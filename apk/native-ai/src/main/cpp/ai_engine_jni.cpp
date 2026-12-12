@@ -94,7 +94,7 @@ static std::string whisper_run(whisper_context* ctx, const std::vector<float>& p
     params.print_timestamps = false;
     params.no_timestamps = true;
     params.suppress_blank = true;
-    params.suppress_non_speech_tokens = true;
+    params.suppress_nst = true;
     params.temperature = 0.0f;
     params.no_context = true;
     // Prompt inicial con vocabulario del pase: ayuda con habla rapida,
