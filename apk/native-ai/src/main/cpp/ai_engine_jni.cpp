@@ -100,7 +100,6 @@ static std::string whisper_run(whisper_context* ctx, const std::vector<float>& p
     // Prompt inicial con vocabulario del pase: ayuda con habla rapida,
     // numeros de cama, horas y terminos de enfermeria en espanol.
     params.initial_prompt = "Pase de guardia de enfermeria en Cuba. Cama 5, cama 9, cama 12. Antibioticoterapia, temperatura, curacion de la herida, paciente afebril, tolera la via oral, hemograma, laboratorio, salon de operaciones, signos vitales, hidratacion, dipirona, ceftriaxona, furosemida.";
-    params.carry_initial_prompt = true;
     params.n_threads = 4;
     // Contexto de audio proporcional al trozo (50 frames/s): con el valor
     // por defecto (1500 = 30 s) cada trozo de 10 s pagaba el codificador
