@@ -11,8 +11,12 @@ import com.getcapacitor.BridgeActivity
  */
 class MainActivity : BridgeActivity() {
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
-        super.onCreate(savedInstanceState)
+        // Capacitor exige registrar los plugins locales ANTES de
+        // super.onCreate(); después, el puente ya se inicializó y
+        // window.Capacitor.Plugins.AiEngine puede no existir en la web
+        // (Escuchar parecía grabar, pero nunca llegaba al micrófono).
         registerPlugin(AiEnginePlugin::class.java)
+        super.onCreate(savedInstanceState)
         // Copia local (sin internet) de los modelos incluidos en la APK a
         // filesDir/models/, una sola vez, en segundo plano. La app funciona
         // sin los modelos para consultar el cuaderno, pero Escuchar con voz

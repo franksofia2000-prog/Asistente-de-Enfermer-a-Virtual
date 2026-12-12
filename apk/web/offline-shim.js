@@ -130,6 +130,29 @@
     try { return (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.AiEngine) || null; } catch (e) { return null; }
   }
 
+  function cuadroTranscripcion() {
+    var ta = document.getElementById("transcripcion-pase");
+    if (ta) return ta;
+    var areas = document.querySelectorAll("textarea");
+    for (var i = 0; i < areas.length; i++) if (areas[i].offsetParent !== null) return areas[i];
+    return areas[0] || null;
+  }
+  function enfocarCuadroTranscripcion() {
+    // Al pulsar Escuchar el cuadro queda enfocado solo: Whisper escribe
+    // ahí automáticamente, sin tocar el cuadro ni el micrófono del teclado.
+    setTimeout(function () {
+      var ta = cuadroTranscripcion();
+      if (ta) { try { ta.focus({ preventScroll: false }); } catch (e) { try { ta.focus(); } catch (e2) {} } }
+    }, 350);
+  }
+  function avisarErrorEscucha(msg) {
+    try {
+      store.chat.push({ id: nextId("chat"), autor: "ia", texto: "⚠️ " + msg, pendingNoteId: null, createdAt: ahora() });
+      guardar(store);
+    } catch (e) {}
+    try { window.alert(msg); } catch (e) {}
+  }
+
   /* --------------------------- datos iniciales ---------------------------- */
   function sembrar() {
     if (store.seeded) return false;
@@ -402,10 +425,26 @@
       store.labs.push(l); guardar(store); return { id: l.id };
     },
     startListening: function () {
-      store.session.estado = "grabando"; store.session.audioBorrado = false; guardar(store);
       var pl = pluginAi();
-      if (pl && pl.startRecording) { pl.startRecording().catch(function () {}); }
-      return { ok: true };
+      enfocarCuadroTranscripcion();
+      if (!pl || !pl.startRecording) {
+        // Antes se marcaba "grabando" aunque el plugin nativo no existiera:
+        // la pantalla decía GRABANDO y Whisper nunca escuchaba.
+        throw new Error("El micrófono de Whisper no está disponible en esta aplicación. Cierra la aplicación, vuelve a abrirla y pulsa Escuchar; si sigue igual, reinstala la APK actualizada.");
+      }
+      // No fingir grabación: solo se marca grabando si el plugin nativo
+      // confirma (permiso concedido y micrófono activo). El error se
+      // muestra en pantalla y en el chat, nunca se traga en silencio.
+      return pl.startRecording().then(function () {
+        store.session.estado = "grabando"; store.session.audioBorrado = false; guardar(store);
+        enfocarCuadroTranscripcion();
+        return { ok: true };
+      }).catch(function (err) {
+        store.session.estado = "inactiva"; guardar(store);
+        var msg = (err && err.message) ? err.message : String(err || "No se pudo activar el micrófono.");
+        avisarErrorEscucha(msg);
+        throw new Error(msg);
+      });
     },
     saveTranscriptionDraft: function (a) {
       store.session.borrador = (a.texto || "").trim() ? a.texto : ""; guardar(store); return { ok: true };
@@ -423,7 +462,11 @@
       var hubo = store.session.demoCorrida || store.notes.some(function (n) { return n.origen === "ia"; }) || store.pendingNotes.length > 0;
       store.session.estado = hubo ? "resumen_pendiente" : "inactiva"; guardar(store);
       var pl = pluginAi();
-      if (pl && pl.stopRecording) { pl.stopRecording().catch(function () {}); }
+      if (pl && pl.stopRecording) {
+        // Al detener, el plugin transcribe el último trozo y lo escribe
+        // en el cuadro por onTranscript; si falla, se avisa, no se traga.
+        pl.stopRecording().catch(function (err) { avisarErrorEscucha((err && err.message) || "No se pudo detener la grabación correctamente."); });
+      }
       return { ok: true };
     },
     acceptSummary: function () {
@@ -684,18 +727,31 @@
   // 0 caracteres y por eso estaba gris e inactivo).
   window.EnfermeriaAI = window.EnfermeriaAI || {};
   window.EnfermeriaAI.onTranscript = function (texto) {
-    var areas = document.querySelectorAll("textarea");
-    for (var i = 0; i < areas.length; i++) {
-      var ta = areas[i];
-      if (ta.offsetParent === null) continue;
-      var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
-      setter.call(ta, (ta.value ? ta.value + " " : "") + texto);
-      ta.dispatchEvent(new Event("input", { bubbles: true }));
-      ta.dispatchEvent(new Event("change", { bubbles: true }));
-      return true;
-    }
-    return false;
+    var ta = cuadroTranscripcion();
+    if (!ta) return false;
+    var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+    setter.call(ta, (ta.value ? ta.value + " " : "") + texto);
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+    ta.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
   };
+  window.EnfermeriaAI.onError = function (msg) { avisarErrorEscucha(String(msg || "Error de grabación.")); return true; };
+  // Texto de la vista previa web corregido en la APK: aquí Whisper
+  // transcribe automáticamente en el cuadro, sin dictado del teclado.
+  function corregirTextoVistaPrevia() {
+    try {
+      var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      var n;
+      while ((n = walker.nextNode())) {
+        if (n.nodeValue && n.nodeValue.indexOf("vista previa") >= 0 && n.nodeValue.indexOf("micrófono de tu teclado") >= 0) {
+          n.nodeValue = "Whisper Base está transcribiendo tu voz dentro del teléfono, sin internet, y el texto aparece solo en el cuadro de abajo. No tienes que tocar el cuadro ni usar el micrófono del teclado. Al procesar, la IA ordena por cama y paciente; si le falta una cama, sonará un tono corto tipo WhatsApp y te preguntará por el chat de texto, sin pausar nada.";
+        }
+      }
+    } catch (e) {}
+  }
+  try {
+    new MutationObserver(corregirTextoVistaPrevia).observe(document.documentElement, { childList: true, subtree: true });
+  } catch (e) {}
   window.EnfermeriaAI.estadoModelos = function () {
     var pl = pluginAi();
     if (pl && pl.modelStatus) return pl.modelStatus();

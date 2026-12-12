@@ -1,7 +1,11 @@
 package cu.enfermeria.asistenteia
 
+import android.Manifest
 import android.media.ToneGenerator
 import android.media.AudioManager
+import com.getcapacitor.PermissionState
+import com.getcapacitor.annotation.Permission
+import com.getcapacitor.annotation.PermissionCallback
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
@@ -36,7 +40,13 @@ import java.io.File
  * secuencial (primero Whisper al grabar, Qwen solo al procesar), nunca las
  * dos a la vez en el arranque.
  */
-@CapacitorPlugin(name = "AiEngine")
+@CapacitorPlugin(
+    name = "AiEngine",
+    permissions = [
+        Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "microfono"),
+        Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notificaciones")
+    ]
+)
 class AiEnginePlugin : Plugin() {
 
     private var recorder: AudioRecorder? = null
@@ -57,38 +67,72 @@ class AiEnginePlugin : Plugin() {
     @PluginMethod
     fun startRecording(call: PluginCall) {
         if (recorder?.isRecording == true) { call.resolve(JSObject().put("recording", true)); return }
-        val file = File(context.cacheDir, "pase-${System.currentTimeMillis()}.wav")
-        recorder = AudioRecorder(file) { partialText ->
-            // Whisper va transcribiendo por trozos: cada trozo se envía a la
-            // web para que aparezca en el cuadro de Escuchar en directo.
-            val ret = JSObject()
-            ret.put("text", partialText)
-            notifyListeners("transcript", ret)
-            // Puente directo por si la web no está escuchando el evento:
-            bridge?.eval("window.EnfermeriaAI && window.EnfermeriaAI.onTranscript && window.EnfermeriaAI.onTranscript(${org.json.JSONObject.quote(partialText)})", null)
+        // RECORD_AUDIO es un permiso en tiempo de ejecución: estar en el
+        // manifiesto NO basta. Antes nunca se pedía, Android entregaba
+        // silencio/errores y Whisper no transcribía nada en 2 minutos.
+        if (getPermissionState("microfono") != PermissionState.GRANTED) {
+            requestPermissionForAliases(arrayOf("microfono", "notificaciones"), call, "permisoMicrofonoCallback")
+            return
         }
-        recorder?.start()
-        recordingFile = file
-        // Servicio en primer plano (2026-12-11): sin él Android podía
-        // pausar/matar la grabación al apagarse la pantalla. Se arranca
-        // ANTES de que empiece el audio y solo se para en stopRecording.
-        // Si no arranca, la grabación sigue con el hilo (ver
-        // RecordingService.start): pierde la protección, no el pase.
-        RecordingService.start(context)
-        // Precarga de Whisper en segundo plano: sin esto, transcribeChunk
-        // devolvía "" porque el modelo aún no estaba cargado (ver NativeAi).
-        Thread {
-            try { NativeAi.loadWhisper(whisperPath()) } catch (e: Exception) { /* se reintentará en transcribe() y el error se mostrará allí */ }
-        }.start()
-        val ret = JSObject()
-        ret.put("recording", true)
-        ret.put("file", file.absolutePath)
-        call.resolve(ret)
+        empezarGrabacion(call)
+    }
+
+    @PermissionCallback
+    fun permisoMicrofonoCallback(call: PluginCall) {
+        if (getPermissionState("microfono") == PermissionState.GRANTED) {
+            empezarGrabacion(call)
+        } else {
+            call.reject("Permiso de micrófono denegado: sin él Whisper no puede escuchar el pase. Actívalo en Ajustes de Android > Aplicaciones > Asistente IA Enfermería Cuba > Permisos > Micrófono, y vuelve a pulsar Escuchar.")
+        }
+    }
+
+    private fun empezarGrabacion(call: PluginCall) {
+        // Sin Whisper copiado en filesDir, transcribeChunk devuelve "" en
+        // silencio. Se comprueba ANTES y se dice claro, instalando en
+        // segundo plano si falta.
+        val whisperFile = File(whisperPath())
+        if (!whisperFile.exists() || whisperFile.length() != 147_951_465L) {
+            Thread { ModelsInstaller.installIfNeeded(context) }.start()
+            call.reject("Whisper todavía se está instalando dentro del teléfono (primera apertura). Espera un minuto, sin cerrar la aplicación, y vuelve a pulsar Escuchar.")
+            return
+        }
+        try {
+            val file = File(context.cacheDir, "pase-${System.currentTimeMillis()}.wav")
+            recorder = AudioRecorder(file, { partialText ->
+                val ret = JSObject()
+                ret.put("text", partialText)
+                notifyListeners("transcript", ret)
+                bridge?.eval("window.EnfermeriaAI && window.EnfermeriaAI.onTranscript && window.EnfermeriaAI.onTranscript(${org.json.JSONObject.quote(partialText)})", null)
+            }, { error ->
+                bridge?.eval("window.EnfermeriaAI && window.EnfermeriaAI.onError && window.EnfermeriaAI.onError(${org.json.JSONObject.quote(error)})", null)
+            }, whisperPath())
+            recorder?.start()
+            recordingFile = file
+            RecordingService.start(context)
+            Thread {
+                try {
+                    if (!NativeAi.loadWhisper(whisperPath())) {
+                        bridge?.eval("window.EnfermeriaAI && window.EnfermeriaAI.onError && window.EnfermeriaAI.onError('Whisper no pudo cargar su modelo dentro del teléfono. Cierra otras aplicaciones, vuelve a abrir esta y pulsa Escuchar de nuevo.')", null)
+                    }
+                } catch (e: Exception) {
+                    bridge?.eval("window.EnfermeriaAI && window.EnfermeriaAI.onError && window.EnfermeriaAI.onError(${org.json.JSONObject.quote("Whisper no pudo cargar su modelo: " + e.message)})", null)
+                }
+            }.start()
+            val ret = JSObject()
+            ret.put("recording", true)
+            ret.put("file", file.absolutePath)
+            call.resolve(ret)
+        } catch (e: Exception) {
+            recorder = null
+            call.reject("No se pudo activar el micrófono: ${e.message}")
+        }
     }
 
     /** La enfermera detiene la grabación. NO borra el audio ni el texto. */
     @PluginMethod
     fun stopRecording(call: PluginCall) {
+        // En segundo plano: stop() transcribe el trozo final y puede tardar.
+        Thread {
         recorder?.stop()
         recorder = null
         // La grabación la detiene solo la enfermera: aquí se para también
@@ -98,6 +142,7 @@ class AiEnginePlugin : Plugin() {
         ret.put("recording", false)
         ret.put("file", recordingFile?.absolutePath)
         call.resolve(ret)
+        }.start()
     }
 
     /** Transcribe un archivo WAV completo con Whisper Base (español). */

@@ -11,14 +11,16 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Grabación continua del pase con AudioRecord (16 kHz, mono, PCM 16 bits,
  * el formato que Whisper espera). La grabación NUNCA se pausa sola: el bucle
  * solo termina cuando la enfermera llama a stop(). Los trozos de audio se
- * guardan en un WAV en el teléfono y, cada ~30 segundos, se transcriben con
+ * guardan en un WAV en el teléfono y, cada ~10 segundos, se transcriben con
  * Whisper Base en un hilo aparte; el texto parcial se entrega por
  * onPartialText para que aparezca en el cuadro de Escuchar en directo.
  * El WAV solo se borra cuando la enfermera acepta el resumen.
  */
 class AudioRecorder(
     private val wavFile: File,
-    private val onPartialText: (String) -> Unit
+    private val onPartialText: (String) -> Unit,
+    private val onError: (String) -> Unit = {},
+    private val whisperModelPath: String? = null
 ) {
     val isRecording: Boolean get() = recording.get()
     private val recording = AtomicBoolean(false)
@@ -62,7 +64,7 @@ class AudioRecorder(
             // de GC en un teléfono viejo). Ahora se acumula en una lista
             // (añadido amortizado O(1)) y solo se convierte a array al
             // transcribir el trozo.
-            val chunk = ArrayList<Short>(SAMPLE_RATE * 30)
+            val chunk = ArrayList<Short>(SAMPLE_RATE * 10)
             while (recording.get()) {
                 val read = rec.read(buffer, 0, buffer.size)
                 if (read > 0) {
@@ -74,17 +76,25 @@ class AudioRecorder(
                     out.write(bytes)
                     totalSamples += read
                     for (i in 0 until read) chunk.add(buffer[i])
-                    // Cada 30 s de audio (~480.000 muestras) se transcribe el
-                    // trozo con Whisper y se entrega el texto parcial.
-                    if (chunk.size >= SAMPLE_RATE * 30) {
-                        val text = try {
-                            NativeAi.transcribeChunk(chunk.toShortArray())
-                        } catch (e: Exception) { "" }
-                        if (text.isNotBlank()) onPartialText(text.trim())
+                    // Cada 10 s de audio se transcribe el trozo con Whisper
+                    // y se entrega el texto parcial al cuadro.
+                    if (chunk.size >= SAMPLE_RATE * 10) {
+                        transcribirTrozo(chunk)
                         chunk.clear()
                     }
+                } else if (read < 0) {
+                    // Sin permiso de micrófono o con el micrófono ocupado,
+                    // AudioRecord puede leer errores/silencio: antes se
+                    // ignoraba y la app fingía grabar sin transcribir nada.
+                    onError("El micrófono no está entregando audio (código $read). Revisa el permiso de micrófono de la aplicación en Ajustes de Android y vuelve a pulsar Escuchar.")
+                    break
                 }
             }
+            // Trozo final parcial: ANTES, al detener, todo lo grabado desde
+            // el último trozo completo se perdía sin transcribir (un dictado
+            // corto daba 0 caracteres). Ahora se transcribe también.
+            if (chunk.size >= SAMPLE_RATE / 2) transcribirTrozo(chunk)
+            chunk.clear()
             out.close()
             // Reescribir solo la cabecera con el tamaño real (sin tocar el
             // audio: abrir en modo truncado aquí borraría la grabación).
@@ -95,9 +105,29 @@ class AudioRecorder(
         thread?.start()
     }
 
+    private fun transcribirTrozo(chunk: ArrayList<Short>) {
+        // Asegurar el modelo cargado: si no, transcribeChunk devuelve ""
+        // en silencio y el cuadro queda a 0 caracteres.
+        if (whisperModelPath != null) {
+            val cargado = try { NativeAi.loadWhisper(whisperModelPath) } catch (e: Exception) { false }
+            if (!cargado) {
+                onError("Whisper no pudo cargar su modelo dentro del teléfono. Cierra otras aplicaciones, vuelve a abrir esta y pulsa Escuchar de nuevo.")
+                return
+            }
+        }
+        val text = try {
+            NativeAi.transcribeChunk(chunk.toShortArray())
+        } catch (e: Exception) {
+            onError("Whisper no pudo transcribir el audio: ${e.message}. Comprueba que los modelos terminaron de instalarse y vuelve a intentarlo.")
+            ""
+        }
+        if (text.isNotBlank()) onPartialText(text.trim())
+    }
+
     fun stop() {
         recording.set(false)
-        thread?.join(5000)
+        // Esperar también la transcripción del trozo final.
+        thread?.join(120000)
         thread = null
     }
 
