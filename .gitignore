@@ -1,0 +1,10 @@
+apk/node_modules/
+apk/models/*.bin
+apk/models/*.gguf
+apk/native-ai/vendor/
+apk/android/app/build/
+apk/android/build/
+apk/android/.gradle/
+apk/android/app/src/main/assets/models/
+apk/android/app/src/main/assets/public/
+*.apk

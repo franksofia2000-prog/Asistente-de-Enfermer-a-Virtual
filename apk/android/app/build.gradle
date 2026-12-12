@@ -1,0 +1,65 @@
+apply plugin: 'com.android.application'
+apply plugin: 'kotlin-android'
+
+android {
+    namespace "cu.enfermeria.asistenteia"
+    compileSdk rootProject.ext.compileSdkVersion
+    // 2026-12-11: AGP 8.7.2 pide por defecto NDK 27.0.12077973, que no está
+    // instalado en esta VM; se fija el NDK 26.3.11579264 ya instalado y
+    // verificado en ~/Android/sdk/ndk/26.3.11579264.
+    ndkVersion "26.3.11579264"
+    defaultConfig {
+        applicationId "cu.enfermeria.asistenteia"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode 1
+        versionName "0.1.0"
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        // Solo arm64-v8a: el ZTE de Jordanys y la inmensa mayoría de los
+        // Android actuales son arm64. Añadir armeabi-v7a duplicaría el
+        // tamaño de las librerías nativas sin necesidad.
+        ndk { abiFilters "arm64-v8a" }
+        aaptOptions {
+            ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+            // Los modelos no se comprimen dentro del APK para que
+            // whisper.cpp / llama.cpp puedan mapearlos directamente.
+            noCompress "bin", "gguf"
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+        }
+    }
+    externalNativeBuild {
+        cmake {
+            path "../../native-ai/CMakeLists.txt"
+            version "3.22.1"
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+    kotlinOptions { jvmTarget = "21" }
+}
+
+repositories {
+    flatDir{
+        dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation "androidx.core:core-ktx:1.13.1"
+    implementation "org.jetbrains.kotlin:kotlin-stdlib:1.9.22"
+    implementation project(':capacitor-android')
+    implementation project(':capacitor-cordova-android-plugins')
+}
+
+apply from: 'capacitor.build.gradle'

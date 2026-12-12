@@ -1,0 +1,9 @@
+{
+	"appId": "cu.enfermeria.asistenteia",
+	"appName": "Asistente IA Enfermería Cuba",
+	"webDir": "web/www",
+	"android": {
+		"allowMixedContent": false
+	},
+	"plugins": {}
+}
