@@ -1,0 +1,111 @@
+name: compilar-apk
+
+# Compila la APK completa (Whisper Base + Qwen 1.5B dentro, ~1,27 GB) en
+# GitHub y la publica como archivo descargable en Releases.
+# No se usa actions/upload-artifact: el plan gratuito de GitHub incluye
+# 500 MB de almacenamiento de artefactos y la APK pesa más del doble;
+# un archivo de Release admite hasta 2 GiB.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: compilar-apk
+  cancel-in-progress: false
+
+jobs:
+  compilar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Descargar el código del repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Instalar Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Restaurar iconos e imagen de Florence Nightingale
+        # Los binarios (iconos, splash, imagen webp, gradle-wrapper.jar)
+        # viajan en binarios.tar.gz.b64 porque la vía de subida usada
+        # solo acepta archivos de texto. Aquí se restauran tal cual.
+        run: |
+          base64 -d binarios.tar.gz.b64 | tar -xz
+          chmod +x apk/android/gradlew apk/scripts/*.sh
+          test -f apk/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          test -f apk/web/www/assets/lampara-florence-nightingale-rzmkqh5j.webp
+          test -f apk/android/gradle/wrapper/gradle-wrapper.jar
+
+      - name: Instalar Android SDK 35, NDK 26.3 y CMake 3.22.1
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" \
+            "build-tools;34.0.0" "ndk;26.3.11579264" "cmake;3.22.1"
+          "$SDKMANAGER" --list_installed | grep -E "platforms;android-35|build-tools;34.0.0|ndk;26.3.11579264|cmake;3.22.1"
+
+      - name: Descargar whisper.cpp y llama.cpp (versiones fijadas)
+        run: bash apk/scripts/fetch-native.sh
+
+      - name: Descargar los dos modelos reales y verificar su SHA-256
+        run: |
+          mkdir -p apk/models
+          curl -L --retry 3 --fail -o apk/models/ggml-base.bin \
+            https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
+          curl -L --retry 3 --fail -o apk/models/qwen2.5-1.5b-instruct-q4_k_m.gguf \
+            https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf
+          bash apk/scripts/prepare-models.sh
+
+      - name: Compilar la APK
+        working-directory: apk
+        run: |
+          npm install --no-audit --no-fund
+          npx cap sync android
+          cd android
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Verificar la APK antes de publicarla
+        run: |
+          APK=apk/android/app/build/outputs/apk/debug/app-debug.apk
+          test -f "$APK"
+          TAMANO=$(stat -c%s "$APK")
+          echo "Tamaño de la APK: $TAMANO bytes"
+          # Con los dos modelos dentro debe superar 1,2 GB; si pesa unos
+          # pocos MB está incompleta y no se publica.
+          test "$TAMANO" -gt 1200000000
+          unzip -l "$APK" | grep -E "147951465 .*assets/models/ggml-base.bin"
+          unzip -l "$APK" | grep -E "1117320736 .*assets/models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+          AAPT="$ANDROID_HOME/build-tools/34.0.0/aapt"
+          "$AAPT" dump badging "$APK" | grep -E "^package: name='cu.enfermeria.asistenteia'"
+          "$AAPT" dump badging "$APK" | grep -E "^sdkVersion:'26'"
+          "$AAPT" dump badging "$APK" | grep -E "^targetSdkVersion:'35'"
+          {
+            echo "Asistente IA Enfermería Cuba — verificación de la APK"
+            echo "Tamaño exacto: $TAMANO bytes"
+            echo "SHA-256: $(sha256sum "$APK" | awk '{print $1}')"
+            echo "Paquete: cu.enfermeria.asistenteia · minSdk 26 · targetSdk 35"
+            echo "Modelos dentro, sin comprimir: Whisper Base (147951465 bytes) y Qwen 1.5B (1117320736 bytes), SHA-256 verificados antes de compilar."
+            echo "Icono: Florence Nightingale (verificar visualmente tras instalar)."
+          } > verificacion-apk.txt
+          cat verificacion-apk.txt
+
+      - name: Publicar la APK en Releases para descargarla en el teléfono
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK=apk/android/app/build/outputs/apk/debug/app-debug.apk
+          ETIQUETA="apk-${{ github.run_number }}"
+          gh release create "$ETIQUETA" "$APK" verificacion-apk.txt \
+            --title "Asistente IA Enfermería Cuba — APK ${{ github.run_number }}" \
+            --notes "APK Android completa con Whisper Base y Qwen 1.5B dentro. Descargar app-debug.apk por WiFi e instalar. Reservar unos 2,5 GB libres para el primer arranque."
