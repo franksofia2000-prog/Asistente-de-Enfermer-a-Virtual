@@ -35,6 +35,7 @@ class AudioRecorder(
     @Volatile var nivelPorcentaje: Int = 0; private set
     @Volatile var trozosTranscritos: Int = 0; private set
     @Volatile var ultimoError: String? = null; private set
+    private var ultimoTextoEntregado: String = ""
 
     companion object { const val SAMPLE_RATE = 16000 }
 
@@ -75,6 +76,11 @@ class AudioRecorder(
                 var totalSamples = 0L
                 var chunk = ShortArray(SAMPLE_RATE * 10)
                 var chunkLen = 0
+                // Solape de 2 s entre trozos: en un pase rapido una palabra
+                // cortada justo en el limite de 10 s se perdia. El siguiente
+                // trozo empieza con los ultimos 2 s y el texto repetido se
+                // deduplica al entregar (ver entregarTexto).
+                var solape = ShortArray(0)
                 var pico = 0
                 var ultimoDiag = System.currentTimeMillis()
                 while (recording.get()) {
@@ -98,7 +104,8 @@ class AudioRecorder(
                             System.arraycopy(buffer, pos, chunk, chunkLen, cabe)
                             chunkLen += cabe; pos += cabe
                             if (chunkLen >= chunk.size) {
-                                val trozo = chunk.copyOf(chunkLen)
+                                val trozo = solape + chunk.copyOf(chunkLen)
+                                solape = chunk.copyOfRange(chunkLen - SAMPLE_RATE * 2, chunkLen)
                                 trabajador.execute { transcribirTrozo(trozo) }
                                 chunk = ShortArray(SAMPLE_RATE * 10); chunkLen = 0
                             }
@@ -116,7 +123,7 @@ class AudioRecorder(
                     }
                 }
                 if (chunkLen >= SAMPLE_RATE / 2) {
-                    val trozo = chunk.copyOf(chunkLen)
+                    val trozo = solape + chunk.copyOf(chunkLen)
                     trabajador.execute { transcribirTrozo(trozo) }
                 }
                 try { out.close() } catch (t: Throwable) {}
@@ -146,14 +153,31 @@ class AudioRecorder(
                 return
             }
             trozosTranscritos++
-            if (text.isNotBlank()) {
-                try { onPartialText(text.trim()) } catch (t: Throwable) {}
-            } else if (nivelPorcentaje <= 1) {
+            if (text.isNotBlank()) entregarTexto(text.trim()) else if (nivelPorcentaje <= 1) {
                 ultimoError = "Whisper no oyó voz en el último trozo (nivel del micrófono muy bajo). Habla cerca del teléfono."
             }
             diag()
         } catch (t: Throwable) {
             error(t.message ?: "Whisper no pudo transcribir el audio.")
+        }
+    }
+
+    /** Entrega sin repetir el solape de 2 s: si el trozo nuevo empieza
+     * repitiendo el final del anterior, esa parte se recorta. */
+    @Synchronized
+    private fun entregarTexto(texto: String) {
+        var nuevo = texto
+        val prev = ultimoTextoEntregado.lowercase().split(Regex("\\s+")).filter { it.isNotBlank() }
+        val act = nuevo.split(Regex("\\s+")).filter { it.isNotBlank() }
+        var quitar = 0
+        val maximo = minOf(prev.size, act.size, 12)
+        for (k in maximo downTo 2) {
+            if (prev.takeLast(k).joinToString(" ") == act.take(k).joinToString(" ").lowercase()) { quitar = k; break }
+        }
+        if (quitar > 0) nuevo = act.drop(quitar).joinToString(" ")
+        if (nuevo.isNotBlank()) {
+            ultimoTextoEntregado = texto
+            try { onPartialText(nuevo) } catch (t: Throwable) {}
         }
     }
 
