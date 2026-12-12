@@ -17,6 +17,21 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # reutiliza. Verificado: la compilación anterior llegó a compilar el
 # ggml de whisper y el JNI, y solo falló en llama.cpp por esa función.
 
+# Enlace estático y sin OpenMP (2026-12-12): con librerías compartidas,
+# libggml/libwhisper/libllama y el runtime OpenMP (libomp.so) pueden no
+# quedar empaquetados en la APK y System.loadLibrary("ai_engine") falla
+# con UnsatisfiedLinkError, que NO es una Exception y mataba el hilo de
+# grabación en silencio (0 caracteres). Todo estático dentro de
+# libai_engine.so elimina esa dependencia. GGML_NATIVE OFF y arquitectura
+# base armv8-a: el binario se compila en un runner x86_64 para un ZTE
+# arm64 modesto; nada de instrucciones del equipo que compila.
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "" FORCE)
+set(GGML_CPU_ARM_ARCH "armv8-a" CACHE STRING "" FORCE)
+set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
+
 # llama.cpp: solo la librería (sin ejemplos, sin servidor, sin tests).
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)

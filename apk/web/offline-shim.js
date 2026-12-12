@@ -150,7 +150,7 @@
       store.chat.push({ id: nextId("chat"), autor: "ia", texto: "⚠️ " + msg, pendingNoteId: null, createdAt: ahora() });
       guardar(store);
     } catch (e) {}
-    try { window.alert(msg); } catch (e) {}
+    mostrarDiagnostico(null, msg);
   }
 
   /* --------------------------- datos iniciales ---------------------------- */
@@ -428,9 +428,9 @@
       var pl = pluginAi();
       enfocarCuadroTranscripcion();
       if (!pl || !pl.startRecording) {
-        // Antes se marcaba "grabando" aunque el plugin nativo no existiera:
-        // la pantalla decía GRABANDO y Whisper nunca escuchaba.
-        throw new Error("El micrófono de Whisper no está disponible en esta aplicación. Cierra la aplicación, vuelve a abrirla y pulsa Escuchar; si sigue igual, reinstala la APK actualizada.");
+        var msgSinPlugin = "El micrófono de Whisper no está disponible en esta aplicación. Cierra la aplicación, vuelve a abrirla y pulsa Escuchar; si sigue igual, reinstala la APK actualizada.";
+        avisarErrorEscucha(msgSinPlugin);
+        return { ok: false, error: msgSinPlugin };
       }
       // No fingir grabación: solo se marca grabando si el plugin nativo
       // confirma (permiso concedido y micrófono activo). El error se
@@ -443,7 +443,8 @@
         store.session.estado = "inactiva"; guardar(store);
         var msg = (err && err.message) ? err.message : String(err || "No se pudo activar el micrófono.");
         avisarErrorEscucha(msg);
-        throw new Error(msg);
+        // No lanzar: lanzar sacaba a la enfermera de la vista Escuchar.
+        return { ok: false, error: msg };
       });
     },
     saveTranscriptionDraft: function (a) {
@@ -719,6 +720,51 @@
     }
   };
 
+
+  /* ------------- diagnóstico visible de Escuchar --------------------- */
+  var diagEstado = { texto: "Diagnóstico: comprobando modelos…", error: "" };
+  function mostrarDiagnostico(texto, error) {
+    if (texto) diagEstado.texto = texto;
+    if (error !== undefined && error !== null) diagEstado.error = String(error || "");
+    try {
+      var ta = cuadroTranscripcion();
+      if (!ta || !ta.parentNode) return;
+      var el = document.getElementById("diagnostico-escuchar");
+      if (!el) {
+        el = document.createElement("div");
+        el.id = "diagnostico-escuchar";
+        el.setAttribute("style", "margin:8px 0;padding:10px 12px;border:2px solid #b58900;border-radius:10px;background:#fff8e1;color:#333;font-size:14px;line-height:1.45;white-space:pre-wrap;word-break:break-word;");
+        ta.parentNode.insertBefore(el, ta);
+      }
+      el.textContent = diagEstado.texto + (diagEstado.error ? "\nÚltimo error: " + diagEstado.error : "\nÚltimo error: ninguno");
+    } catch (e) {}
+  }
+  function refrescarDiagnostico() {
+    var pl = pluginAi();
+    if (!pl || !pl.modelStatus) {
+      mostrarDiagnostico("Diagnóstico: plugin nativo no disponible en esta vista.");
+      return;
+    }
+    pl.modelStatus().then(function (st) {
+      var mb = function (b) { return Math.round((b || 0) / 1000000); };
+      var lineas = "Diagnóstico: Whisper " + (st.whisper ? "listo (" + mb(st.whisperBytes) + " MB)" : "NO listo (" + mb(st.whisperBytes) + " MB)") +
+        " · Qwen " + (st.qwen ? "listo" : "no listo") +
+        " · Librería nativa " + (st.libreriaNativa ? "cargada" : "NO cargada") +
+        " · Espacio libre " + mb(st.libreBytes) + " MB";
+      if (st.instalando) lineas += "\nPreparando modelos, espera: " + (st.estadoModelos || "") + (st.progreso >= 0 ? " (" + st.progreso + " %)" : "");
+      else if (st.estadoModelos) lineas += "\n" + st.estadoModelos;
+      lineas += "\nMicrófono: " + (st.grabando ? "grabando" : "parado") +
+        " · " + (st.segundos || 0) + " s · nivel " + (st.nivel || 0) + " %" +
+        " · trozos transcritos: " + (st.trozos || 0);
+      mostrarDiagnostico(lineas, st.ultimoError || diagEstado.error);
+    }).catch(function () {});
+  }
+  try {
+    setInterval(function () { if (cuadroTranscripcion()) refrescarDiagnostico(); }, 2000);
+    new MutationObserver(function () { if (cuadroTranscripcion() && !document.getElementById("diagnostico-escuchar")) refrescarDiagnostico(); })
+      .observe(document.documentElement, { childList: true, subtree: true });
+  } catch (e) {}
+
   /* ------------- transcripción en directo (Whisper -> cuadro) ------------- */
   // El plugin nativo emite "transcript" con el texto que Whisper va
   // reconociendo. Este puente lo escribe en el cuadro de Escuchar con un
@@ -735,7 +781,8 @@
     ta.dispatchEvent(new Event("change", { bubbles: true }));
     return true;
   };
-  window.EnfermeriaAI.onError = function (msg) { avisarErrorEscucha(String(msg || "Error de grabación.")); return true; };
+  window.EnfermeriaAI.onError = function (msg) { avisarErrorEscucha(String(msg || "Error de grabación.")); refrescarDiagnostico(); return true; };
+  window.EnfermeriaAI.onDiag = function (diag) { refrescarDiagnostico(); return true; };
   // Texto de la vista previa web corregido en la APK: aquí Whisper
   // transcribe automáticamente en el cuadro, sin dictado del teclado.
   function corregirTextoVistaPrevia() {

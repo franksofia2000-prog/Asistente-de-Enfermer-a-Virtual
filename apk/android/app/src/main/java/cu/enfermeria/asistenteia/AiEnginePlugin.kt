@@ -51,6 +51,16 @@ class AiEnginePlugin : Plugin() {
 
     private var recorder: AudioRecorder? = null
     private var recordingFile: File? = null
+    @Volatile private var ultimoError: String? = null
+    @Volatile private var ultimoDiag: String = ""
+
+    private fun evalJs(js: String) {
+        try { bridge?.eval(js, null) } catch (t: Throwable) {}
+    }
+    private fun avisarError(msg: String) {
+        ultimoError = msg
+        evalJs("window.EnfermeriaAI && window.EnfermeriaAI.onError && window.EnfermeriaAI.onError(${org.json.JSONObject.quote(msg)})")
+    }
 
     /** RAM disponible ahora mismo en el teléfono, en bytes. */
     private fun memoriaDisponibleBytes(): Long {
@@ -90,10 +100,17 @@ class AiEnginePlugin : Plugin() {
         // Sin Whisper copiado en filesDir, transcribeChunk devuelve "" en
         // silencio. Se comprueba ANTES y se dice claro, instalando en
         // segundo plano si falta.
+        if (!NativeAi.libraryLoaded) {
+            call.reject(NativeAi.loadError ?: "La librería nativa de las IA no cargó. Reinstala la APK actualizada.")
+            return
+        }
         val whisperFile = File(whisperPath())
         if (!whisperFile.exists() || whisperFile.length() != 147_951_465L) {
             Thread { ModelsInstaller.installIfNeeded(context) }.start()
-            call.reject("Whisper todavía se está instalando dentro del teléfono (primera apertura). Espera un minuto, sin cerrar la aplicación, y vuelve a pulsar Escuchar.")
+            val libreMb = ModelsInstaller.libreBytes(context) / 1_000_000L
+            call.reject("Preparando modelos, espera: Whisper aún no está instalado dentro del teléfono. " +
+                "Estado: ${ModelsInstaller.estado} Espacio libre: $libreMb MB. " +
+                "Deja la aplicación abierta unos minutos y vuelve a pulsar Escuchar; mira la línea de diagnóstico.")
             return
         }
         try {
@@ -101,30 +118,31 @@ class AiEnginePlugin : Plugin() {
             recorder = AudioRecorder(file, { partialText ->
                 val ret = JSObject()
                 ret.put("text", partialText)
-                notifyListeners("transcript", ret)
-                bridge?.eval("window.EnfermeriaAI && window.EnfermeriaAI.onTranscript && window.EnfermeriaAI.onTranscript(${org.json.JSONObject.quote(partialText)})", null)
-            }, { error ->
-                bridge?.eval("window.EnfermeriaAI && window.EnfermeriaAI.onError && window.EnfermeriaAI.onError(${org.json.JSONObject.quote(error)})", null)
-            }, whisperPath())
+                try { notifyListeners("transcript", ret) } catch (t: Throwable) {}
+                evalJs("window.EnfermeriaAI && window.EnfermeriaAI.onTranscript && window.EnfermeriaAI.onTranscript(${org.json.JSONObject.quote(partialText)})")
+            }, { error -> avisarError(error) }, whisperPath(), { diag ->
+                ultimoDiag = diag
+                evalJs("window.EnfermeriaAI && window.EnfermeriaAI.onDiag && window.EnfermeriaAI.onDiag(${org.json.JSONObject.quote(diag)})")
+            })
             recorder?.start()
             recordingFile = file
             RecordingService.start(context)
             Thread {
                 try {
-                    if (!NativeAi.loadWhisper(whisperPath())) {
-                        bridge?.eval("window.EnfermeriaAI && window.EnfermeriaAI.onError && window.EnfermeriaAI.onError('Whisper no pudo cargar su modelo dentro del teléfono. Cierra otras aplicaciones, vuelve a abrir esta y pulsa Escuchar de nuevo.')", null)
+                    if (!NativeAi.loadWhisperSeguro(whisperPath())) {
+                        avisarError("Whisper no pudo cargar su modelo dentro del teléfono. Cierra otras aplicaciones, vuelve a abrir esta y pulsa Escuchar de nuevo.")
                     }
-                } catch (e: Exception) {
-                    bridge?.eval("window.EnfermeriaAI && window.EnfermeriaAI.onError && window.EnfermeriaAI.onError(${org.json.JSONObject.quote("Whisper no pudo cargar su modelo: " + e.message)})", null)
+                } catch (t: Throwable) {
+                    avisarError(t.message ?: "Whisper no pudo cargar su modelo.")
                 }
             }.start()
             val ret = JSObject()
             ret.put("recording", true)
             ret.put("file", file.absolutePath)
             call.resolve(ret)
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             recorder = null
-            call.reject("No se pudo activar el micrófono: ${e.message}")
+            call.reject("No se pudo activar el micrófono: ${t.message}")
         }
     }
 
@@ -156,11 +174,11 @@ class AiEnginePlugin : Plugin() {
         }
         Thread {
             try {
-                val text = NativeAi.transcribe(whisperPath(), path)
+                val text = NativeAi.transcribeSeguro(whisperPath(), path)
                 val ret = JSObject(); ret.put("text", text)
                 call.resolve(ret)
-            } catch (e: Exception) {
-                call.reject("Whisper no pudo transcribir: ${e.message}")
+            } catch (t: Throwable) {
+                call.reject(t.message ?: "Whisper no pudo transcribir.")
             }
         }.start()
     }
@@ -187,11 +205,11 @@ class AiEnginePlugin : Plugin() {
         val maxTokens = (call.getInt("maxTokens", 1200) ?: 1200).coerceIn(100, 2048)
         Thread {
             try {
-                val text = NativeAi.complete(qwenPath(), prompt, maxTokens)
+                val text = NativeAi.completeSeguro(qwenPath(), prompt, maxTokens)
                 val ret = JSObject(); ret.put("text", text)
                 call.resolve(ret)
-            } catch (e: Exception) {
-                call.reject("Qwen no pudo completar: ${e.message}")
+            } catch (t: Throwable) {
+                call.reject(t.message ?: "Qwen no pudo completar.")
             }
         }.start()
     }
@@ -208,6 +226,18 @@ class AiEnginePlugin : Plugin() {
         val ret = JSObject()
         ret.put("whisper", whisper)
         ret.put("qwen", qwen)
+        ret.put("whisperBytes", if (whisperFile.exists()) whisperFile.length() else 0L)
+        ret.put("qwenBytes", if (qwenFile.exists()) qwenFile.length() else 0L)
+        ret.put("libreBytes", ModelsInstaller.libreBytes(context))
+        ret.put("instalando", ModelsInstaller.instalando)
+        ret.put("progreso", ModelsInstaller.progreso)
+        ret.put("estadoModelos", ModelsInstaller.estado)
+        ret.put("libreriaNativa", NativeAi.libraryLoaded)
+        ret.put("grabando", recorder?.isRecording == true)
+        ret.put("segundos", recorder?.segundosGrabados ?: 0)
+        ret.put("nivel", recorder?.nivelPorcentaje ?: 0)
+        ret.put("trozos", recorder?.trozosTranscritos ?: 0)
+        ret.put("ultimoError", ultimoError ?: recorder?.ultimoError ?: ModelsInstaller.ultimoError ?: NativeAi.loadError ?: "")
         ret.put("modo", if (whisper && qwen) "modelos incluidos en la APK" else "modelos no instalados")
         call.resolve(ret)
     }

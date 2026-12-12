@@ -11,6 +11,10 @@
 #include <string>
 #include <vector>
 #include <mutex>
+#include <cmath>
+#include <android/log.h>
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "AiEngine", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "AiEngine", __VA_ARGS__)
 #include "whisper.h"
 #include "llama.h"
 
@@ -29,14 +33,34 @@ static std::string jstring_to_std(JNIEnv* env, jstring s) {
     return out;
 }
 static jstring std_to_jstring(JNIEnv* env, const std::string& s) {
-    return env->NewStringUTF(s.c_str());
+    // NewStringUTF exige UTF-8 modificado válido; un byte inválido de un
+    // segmento de Whisper puede abortar el proceso en una APK depurable.
+    // Se sustituye cualquier secuencia inválida por '?' antes de cruzar JNI.
+    std::string out; out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == 0) { out += '?'; i++; continue; }
+        if (c < 0x80) { out += (char)c; i++; continue; }
+        int len = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : (c >= 0xC0) ? 2 : 0;
+        bool ok = len > 0 && i + len <= s.size();
+        if (ok) for (int k = 1; k < len; k++) if (((unsigned char)s[i+k] & 0xC0) != 0x80) ok = false;
+        if (!ok) { out += '?'; i++; continue; }
+        out.append(s, i, len); i += len;
+    }
+    jstring r = env->NewStringUTF(out.c_str());
+    if (!r && env->ExceptionCheck()) env->ExceptionClear();
+    return r;
 }
 
 static whisper_context* whisper_loaded(const std::string& path) {
     if (g_whisper && g_whisper_path == path) return g_whisper;
     if (g_whisper) { whisper_free(g_whisper); g_whisper = nullptr; }
     whisper_context_params params = whisper_context_default_params();
+    params.use_gpu = false;   // solo CPU: no hay backend GPU en la APK
+    params.flash_attn = false;
+    LOGI("Cargando Whisper desde %s", path.c_str());
     g_whisper = whisper_init_from_file_with_params(path.c_str(), params);
+    LOGI("Whisper cargado: %s", g_whisper ? "si" : "NO");
     if (g_whisper) g_whisper_path = path;
     return g_whisper;
 }
@@ -69,7 +93,22 @@ static std::string whisper_run(whisper_context* ctx, const std::vector<float>& p
     params.print_progress = false;
     params.print_timestamps = false;
     params.no_timestamps = true;
-    if (whisper_full(ctx, params, pcm.data(), (int)pcm.size()) != 0) return "";
+    params.suppress_blank = true;
+    params.temperature = 0.0f;
+    params.n_threads = 4;
+    // Contexto de audio proporcional al trozo (50 frames/s): con el valor
+    // por defecto (1500 = 30 s) cada trozo de 10 s pagaba el codificador
+    // completo de 30 s en un procesador modesto y el primer texto tardaba
+    // decenas de segundos en aparecer.
+    int audio_ctx = (int)std::ceil((double)pcm.size() / 16000.0 * 50.0) + 64;
+    if (audio_ctx < 256) audio_ctx = 256;
+    if (audio_ctx > 1500) audio_ctx = 1500;
+    params.audio_ctx = audio_ctx;
+    LOGI("whisper_full: %zu muestras, audio_ctx=%d", pcm.size(), audio_ctx);
+    if (pcm.empty()) return "";
+    int rc = whisper_full(ctx, params, pcm.data(), (int)pcm.size());
+    LOGI("whisper_full rc=%d segmentos=%d", rc, rc == 0 ? whisper_full_n_segments(ctx) : -1);
+    if (rc != 0) return std::string("\x01ERROR:Whisper no pudo transcribir (codigo ") + std::to_string(rc) + ").";
     std::string text;
     int n = whisper_full_n_segments(ctx);
     for (int i = 0; i < n; i++) {
@@ -107,7 +146,8 @@ Java_cu_enfermeria_asistenteia_NativeAi_transcribeChunk(JNIEnv* env, jclass, jsh
     // El modelo se carga perezosamente: el primer trozo usa el modelo ya
     // copiado en filesDir/models/ggml-base.bin por ModelsInstaller.
     // La ruta exacta la resuelve el plugin; aquí se usa la última cargada.
-    if (!g_whisper) return std_to_jstring(env, "");
+    if (!g_whisper) return std_to_jstring(env, "\x01ERROR:El modelo Whisper no esta cargado en memoria.");
+    if (!samples) return std_to_jstring(env, "\x01ERROR:Trozo de audio vacio.");
     jsize n = env->GetArrayLength(samples);
     std::vector<jshort> raw(n);
     env->GetShortArrayRegion(samples, 0, n, raw.data());
