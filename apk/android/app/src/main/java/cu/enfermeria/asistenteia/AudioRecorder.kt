@@ -7,7 +7,6 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
@@ -35,7 +34,6 @@ class AudioRecorder(
     // eficiente que tres trozos de 12 s con solape.
     private val cola = LinkedBlockingQueue<ShortArray>()
     private val finCola = AtomicBoolean(false)
-    private val encolados = AtomicInteger(0)
     @Volatile var trozosEnCola: Int = 0; private set
     @Volatile var ultimoTrozoMs: Long = 0; private set
     @Volatile var fuenteAudio: String = ""; private set
