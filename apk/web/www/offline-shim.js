@@ -1,112 +1,322 @@
 /* ============================================================================
- * offline-shim.js — Capa offline local de la APK "Asistente IA Enfermería Cuba"
+ * offline-shim.js — Capa offline local de la APK «Asistente IA Enfermería
+ * Cuba» (versión 2026-12-15, para el cliente web actual index-3qbxak3x.js).
  * ----------------------------------------------------------------------------
- * Sustituye al servidor web del prototipo (Hatch): intercepta los POST a
- * "./actions" que hace el cliente React (createActionClient) y los resuelve
- * EN EL TELÉFONO, con los mismos nombres de acción y la misma forma de
- * respuesta ({data} o {error}). Los datos se guardan en localStorage
- * (clave "enf-cuba-apk-v1"): sin servidor, sin nube, sin internet.
+ * Sustituye al servidor de la vista previa: intercepta los POST RPC
+ * {action, args} a «./actions» que hace el cliente (createActionClient) y
+ * los resuelve EN EL TELÉFONO, con los mismos nombres de acción y la misma
+ * forma de respuesta ({data} o {error}) que server/src/actions.ts.
+ * Los datos se guardan en localStorage (clave «enf-cuba-apk-v2»): sin
+ * servidor, sin nube, sin internet y sin consumir datos móviles.
  *
- * La transcripción por voz NO usa el reconocimiento del navegador ni de
- * Google (envían el audio a la nube). La hace Whisper Base dentro del
- * teléfono, a través del plugin nativo Capacitor "AiEngine"
- * (window.Capacitor.Plugins.AiEngine); el resumen/ordenado lo hace Qwen 1.5B
- * en el teléfono, por el mismo plugin. Si el plugin nativo no está presente
- * (por ejemplo, abriendo esta web en un navegador de escritorio), el
- * procesado usa un analizador determinista local y lo dice en el resumen
- * ("modo sin Qwen"): nunca finge que Qwen procesó cuando no lo hizo.
+ * Instalación nueva EN CERO: cero pacientes, cero tareas, cero notas y cero
+ * laboratorio, sin ningún dato ficticio sembrado; cada usuario agrega sus
+ * propios datos. La clave v2 es nueva a propósito: la v1 de la APK anterior
+ * nacía con pacientes ficticios de demostración y notas inmutables con
+ * adendas, y ese almacén no debe heredarse.
  *
- * Reglas que se mantienen, tal como Jordanys las fijó:
- *  - Grabación global, nunca se pausa sola; solo la enfermera la detiene.
- *  - Detener NUNCA borra: el borrador queda guardado y el audio solo se
- *    borra cuando la enfermera acepta el resumen (acceptSummary).
- *  - Notas firmadas e inmutables: la corrección es con adenda, nunca editar.
- *  - Pase largo (2026-12-11): se procesa solo en partes de 12.000
- *    caracteres de prompt y 20 frases como máximo por parte (cada frase
- *    da como mucho una nota, así que el tope de 20 notas por parte no
- *    pierde nada en un pase normal), acumulando todas; el resumen dice
- *    cuántas partes se procesaron y si alguna nota quedó fuera o alguna
- *    parte falló (el borrador queda para reintentarlo).
- *  - Alta (2026-12-11): las pendientes y los descartados llevan cama y
- *    patientId cuando se conocían al crearlos, y el alta borra solo los
- *    vinculados a ese paciente (por patientId o por su cama), más los
- *    mensajes del chat que preguntaban por esas pendientes; las notas sin
- *    cama conocida no se tocan nunca.
- *  - Admin: email fijo franksofia2000@gmail.com por defecto, PIN de 4
- *    dígitos que caduca a los 5 minutos, máximo 3 intentos, y otro
- *    dispositivo nunca cierra la sesión automáticamente.
- *  - El PIN por correo NO es real en esta APK sin servidor de correo: se
- *    genera en el teléfono y se muestra en pantalla como SIMULACIÓN, igual
- *    que en el prototipo. No se finge un envío que no existe.
+ * Perfiles: solo enfermero (predeterminado) y médico; no hay perfil de
+ * laboratorio. Es un asistente personal, no una historia clínica: las notas
+ * de enfermería y las médicas se editan directamente desde el perfil de su
+ * profesión (editar la de la otra profesión se rechaza en español) y los
+ * resultados de laboratorio se editan desde cualquiera de los dos perfiles.
+ * La cabecera del paciente lleva edad y alergias editables; sin alergias
+ * conocidas la casilla dice «No refiere».
+ *
+ * Voz: la pantalla Escuchar usa SpeechRecognition/webkitSpeechRecognition
+ * del navegador, que en la WebView de la APK no existe o sería en línea.
+ * Por eso, SOLO si el plugin nativo Capacitor «AiEngine» está presente, este
+ * shim instala un SpeechRecognition falso respaldado por Whisper Base
+ * dentro del teléfono: start() llama a AiEngine.startRecording() (que pide
+ * el permiso de micrófono), los trozos que Whisper transcribe llegan por
+ * window.EnfermeriaAI.onTranscript (y por el evento «transcript» del
+ * plugin, deduplicado) y se emiten como onresult con frases finales en el
+ * formato que espera App.tsx. Nunca se pausa solo: solo stop()/abort() de
+ * la enfermera lo detienen (AiEngine.stopRecording()). Si el plugin no
+ * está (prueba en un navegador), el SpeechRecognition real queda intacto.
+ *
+ * Análisis: procesarTranscripcion intenta Qwen 1.5B en el teléfono
+ * (AiEngine.complete, maxTokens 800) con un tiempo límite corto; si Qwen
+ * no responde a tiempo, falla o devuelve algo ilegible, analiza al instante
+ * la capa rápida local por reglas (la misma de client/src/analisis-local.ts
+ * y del servidor) y el resumen lo dice con honestidad (motor «local»):
+ * nunca finge que Qwen procesó cuando no lo hizo y nunca se queda colgado.
+ * La propuesta se decide NOTA A NOTA (confirmarElementoPropuesta); en cada
+ * decisión el chat queda reiniciado y, al decidir la última, también se
+ * reinicia el panel del pase y se borra el audio (AiEngine.deleteAudio()).
+ * Toda tarea aceptada o creada con hora nace con su alarma automática:
+ * se marca alarma=true y se programa la notificación local del sistema con
+ * el plugin Capacitor LocalNotifications (registrado en la APK), con
+ * allowWhileIdle para que suene a su hora aunque el teléfono duerma.
+ *
+ * Administrador: PIN simulado OFFLINE, como antes: se genera en el propio
+ * teléfono y se devuelve como pinSimulado para mostrarlo en pantalla; NO se
+ * envía ningún correo (no hay servidor de correo) y no se rompe el diseño
+ * sin internet. Caduca a los 5 minutos, máximo 3 intentos y otro
+ * dispositivo nunca cierra la sesión automáticamente.
  * ========================================================================== */
 (function () {
   "use strict";
-  var KEY = "enf-cuba-apk-v1";
+
+  var KEY = "enf-cuba-apk-v2";
   var ADMIN_EMAIL_DEFECTO = "franksofia2000@gmail.com";
-  /* Topes de escala (2026-12-11, auditoría de robustez): el almacén es un
-     solo JSON en localStorage (~5-10 MB en WebView) que se reescribe entero
-     en cada acción. Sin topes, el chat, los descartados y los pendientes
-     crecen sin fin y acaban llenando la cuota y perdiendo datos en silencio.
-     Los datos clínicos (pacientes/notas/tareas/labs) NO se podan nunca
-     solos: solo se borran al dar el alta o por decisión de la enfermera.
-     El tope de pacientes (80) está por encima de los 40-50 recomendados
-     por sala; es un guardarraíl, no un límite clínico. */
-  var MAX_CHAT = 200, MAX_DISCARDED = 100, MAX_PENDING = 60, MAX_PATIENTS = 80;
-  var PIN_SOLICITUD_INTERVALO_MS = 30000; // mínimo 30 s entre solicitudes de PIN
-  /* Pase largo (2026-12-11): el prompt de Qwen admite 12.000 caracteres
-     como máximo (el mismo límite que AiEnginePlugin.complete) y cada parte
-     admite 20 notas como máximo. Un pase de 40-50 pacientes se divide solo
-     en partes por frases y se procesa parte a parte, acumulando las notas
-     y tareas de todas. El resumen final dice cuántas partes se procesaron
-     y si alguna nota quedó fuera del límite por parte. */
-  var MAX_PROMPT_CHARS = 12000, MAX_NOTAS_POR_PARTE = 20;
-  var SALUDO_IA =
-    "Hola, soy tu asistente de enfermería personalizado. ¿Comenzamos? Cuando pulses «Escuchar» transcribo el pase y ordeno las notas por cama y paciente. Si me falta la cama de alguna nota, te lo pregunto aquí, por texto, sin pausar la grabación.";
+  /* Tiempo límite corto para Qwen en el teléfono: el cliente espera 20 s
+     antes de pasar a su capa local, así que el shim debe responder antes.
+     Si Qwen tarda más, la capa local analiza al instante y la propuesta
+     llega igual al chat, nota a nota. (La versión anterior esperaba 90 s
+     por parte y la pantalla se quedaba en «analizando».) */
+  var QWEN_TIMEOUT_MS = 12000;
+  var QWEN_MAX_TOKENS = 800;
+  var MAX_PROMPT_CHARS = 12000; // el mismo límite de AiEnginePlugin.complete
+  var MAX_FRAGMENTOS = 60; // el mismo límite por análisis del servidor
+  /* Topes solo para listas no clínicas (chat, descartados, pendientes y
+     registro de accesos): los datos clínicos no se podan nunca solos. */
+  var MAX_CHAT = 200, MAX_DISCARDED = 200, MAX_PENDING = 200, MAX_LOGS = 500;
 
   /* ------------------------------ almacén -------------------------------- */
+  var memoriaLocal = {}; // respaldo si localStorage no estuviera disponible
+  function leerClave(clave) {
+    try { return window.localStorage.getItem(clave); }
+    catch (e) { return Object.prototype.hasOwnProperty.call(memoriaLocal, clave) ? memoriaLocal[clave] : null; }
+  }
+  function escribirClave(clave, valor) {
+    try { window.localStorage.setItem(clave, valor); return true; }
+    catch (e) { memoriaLocal[clave] = valor; return false; }
+  }
+
   function vacio() {
     return {
       seq: { patient: 1, note: 1, task: 1, lab: 1, pending: 1, discarded: 1, chat: 1, log: 1 },
-      seeded: false,
-      patients: [], notes: [], tasks: [], labs: [], pendingNotes: [], discarded: [],
-      chat: [], stats: { altas: 0, notasRegistradas: 0, tareasCompletadas: 0, minutosAhorrados: 0 },
-      session: { estado: "inactiva", audioBorrado: false, demoCorrida: false, borrador: "", ultimoProcesado: null },
+      /* baseCreada = ya existen las filas base (sesión, estadísticas), como
+         en el servidor: una instalación nueva nace sin ellas y getState
+         devuelve seeded=false con todo en cero. */
+      baseCreada: false,
+      patients: [], notes: [], tasks: [], labs: [],
+      pendingNotes: [], discarded: [], chat: [],
+      session: {
+        estado: "inactiva", audioBorrado: false, demoCorrida: false,
+        borrador: "", propuesta: null, ultimoProcesado: null,
+      },
+      stats: { altas: 0, notasRegistradas: 0, tareasCompletadas: 0, minutosAhorrados: 0 },
       profile: null,
-      admin: { email: ADMIN_EMAIL_DEFECTO, pin: null, pinExpiraEn: null, intentosFallidos: 0, bloqueado: false, dispositivoVinculado: false, ultimoAcceso: null, sesionNombre: null, sesionDispositivo: null, sesionDispositivoId: null, sesionDesde: null, verificadoNombre: null, verificadoDispositivo: null, verificadoDispositivoId: null, pinUltimaSolicitud: null, pinSolicitudes: 0 },
+      admin: {
+        email: ADMIN_EMAIL_DEFECTO, pin: null, pinExpiraEn: null,
+        intentosFallidos: 0, bloqueado: false, dispositivoVinculado: false,
+        ultimoAcceso: null, sesionNombre: null, sesionDispositivo: null,
+        sesionDispositivoId: null, sesionDesde: null, verificadoNombre: null,
+        verificadoDispositivo: null, verificadoDispositivoId: null,
+      },
       sync: { modo: "ambas", ultimaSincronizacion: null },
       adminLogs: [],
-      audio: { grabando: false, archivo: null } // nombre del WAV local; se borra en acceptSummary
     };
   }
+
   function cargar() {
-    try { var s = JSON.parse(localStorage.getItem(KEY) || "null"); if (s && s.patients) return s; } catch (e) {}
-    var s2 = vacio(); guardar(s2); return s2;
+    try {
+      var s = JSON.parse(leerClave(KEY) || "null");
+      if (s && Array.isArray(s.patients) && s.seq && s.session && s.admin) {
+        /* Compatibilidad defensiva: si faltara algún campo, se completa
+           con su valor en cero en vez de romper la apertura. */
+        var base = vacio();
+        Object.keys(base).forEach(function (k) { if (s[k] === undefined) s[k] = base[k]; });
+        Object.keys(base.session).forEach(function (k) { if (s.session[k] === undefined) s.session[k] = base.session[k]; });
+        Object.keys(base.admin).forEach(function (k) { if (s.admin[k] === undefined) s.admin[k] = base.admin[k]; });
+        Object.keys(base.seq).forEach(function (k) { if (!s.seq[k]) s.seq[k] = 1; });
+        return s;
+      }
+    } catch (e) { /* almacén ilegible: se nace en cero, sin ficticios */ }
+    return vacio();
   }
-  /* Poda solo de listas no clínicas. Nunca toca pacientes/notas/tareas/labs. */
-  function podarListas(s, fuerte) {
-    if (s.chat.length > MAX_CHAT) s.chat = s.chat.slice(-MAX_CHAT);
-    if (s.discarded.length > MAX_DISCARDED) s.discarded = s.discarded.slice(-MAX_DISCARDED);
-    if (s.pendingNotes.length > MAX_PENDING) s.pendingNotes = s.pendingNotes.slice(-MAX_PENDING);
-    if (s.adminLogs.length > 30) s.adminLogs = s.adminLogs.slice(0, 30);
-    if (fuerte) { s.chat = s.chat.slice(-50); s.discarded = s.discarded.slice(-20); s.pendingNotes = s.pendingNotes.slice(-20); }
-  }
-  function guardar(s) {
-    podarListas(s, false);
-    try { localStorage.setItem(KEY, JSON.stringify(s)); return true; }
-    catch (e) {
-      /* Cuota de localStorage llena: antes se perdía el guardado en
-         silencio (catch vacío). Ahora se poda fuerte y se reintenta una
-         vez; si sigue sin caber, queda en memoria y se avisa por consola
-         en vez de fingir que se guardó. */
-      try { podarListas(s, true); localStorage.setItem(KEY, JSON.stringify(s)); return true; }
-      catch (e2) { try { console.warn("[EnfermeriaIA-APK] no se pudo guardar: almacenamiento local lleno; los datos quedan solo en memoria."); } catch (e3) {} return false; }
+
+  var store = cargar();
+
+  function podarListas(fuerte) {
+    if (store.chat.length > MAX_CHAT) store.chat = store.chat.slice(-MAX_CHAT);
+    if (store.discarded.length > MAX_DISCARDED) store.discarded = store.discarded.slice(-MAX_DISCARDED);
+    if (store.pendingNotes.length > MAX_PENDING) store.pendingNotes = store.pendingNotes.slice(-MAX_PENDING);
+    if (store.adminLogs.length > MAX_LOGS) store.adminLogs = store.adminLogs.slice(0, MAX_LOGS);
+    if (fuerte) {
+      store.chat = store.chat.slice(-50);
+      store.discarded = store.discarded.slice(-50);
+      store.pendingNotes = store.pendingNotes.slice(-50);
+      store.adminLogs = store.adminLogs.slice(0, 50);
     }
   }
-  var store = cargar();
+
+  /* Guardado local INMEDIATO y síncrono en cada acción: el paciente (y
+     todo lo demás) queda guardado en el teléfono al instante, sin quedarse
+     en «Guardando…» esperando red alguna. */
+  function guardar() {
+    podarListas(false);
+    if (escribirClave(KEY, JSON.stringify(store))) return true;
+    try {
+      podarListas(true);
+      if (escribirClave(KEY, JSON.stringify(store))) return true;
+    } catch (e) { /* se avisa abajo */ }
+    try { console.warn("[EnfermeriaIA-APK] no se pudo guardar: almacenamiento local lleno; los datos quedan solo en memoria."); } catch (e2) {}
+    return false;
+  }
+
   function nextId(tabla) { var id = store.seq[tabla]; store.seq[tabla] = id + 1; return id; }
   function ahora() { return new Date().toISOString(); }
   function nombreDe(p) {
     return [p.nombre, p.segundoNombre, p.primerApellido, p.segundoApellido].filter(Boolean).join(" ");
+  }
+  function porCama(cama) { return store.patients.find(function (p) { return p.cama === cama; }) || null; }
+  function porId(lista, id) { return lista.find(function (x) { return x.id === id; }) || null; }
+
+  /* Perfil personal de este teléfono: enfermero por defecto o médico.
+     Sin perfil registrado todavía, enfermería, que es el predeterminado. */
+  function perfilActual() {
+    return {
+      nombre: store.profile ? store.profile.nombre : "Enfermería",
+      profesion: store.profile && store.profile.profesion === "medicina" ? "medicina" : "enfermeria",
+    };
+  }
+
+  function bumpStats(delta) {
+    store.baseCreada = true;
+    store.stats.altas += delta.altas || 0;
+    store.stats.notasRegistradas += delta.notas || 0;
+    store.stats.tareasCompletadas += delta.tareas || 0;
+    store.stats.minutosAhorrados += delta.minutos || 0;
+  }
+
+  function limpiarReferenciasPendientes() {
+    var vivos = {};
+    store.pendingNotes.forEach(function (p) { vivos[p.id] = true; });
+    store.chat.forEach(function (m) {
+      if (m.pendingNoteId != null && !vivos[m.pendingNoteId]) m.pendingNoteId = null;
+    });
+  }
+
+  /* --------------------------- puente nativo ----------------------------- */
+  function pluginAi() {
+    try {
+      return (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.AiEngine) || null;
+    } catch (e) { return null; }
+  }
+  function pluginNotificaciones() {
+    try {
+      return (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.LocalNotifications) || null;
+    } catch (e) { return null; }
+  }
+
+  /* ------------------------------- alarmas ------------------------------- */
+  /* Fecha de la alarma según el día dicho: «mañana» y «pasado mañana»
+     desplazan el día; «hoy» es hoy (si la hora ya pasó, suena enseguida);
+     sin día dicho, la próxima vez que llegue esa hora. */
+  function fechaAlarma(hora, dia) {
+    var m = String(hora || "").match(/^(\d{1,2}):(\d{2})$/);
+    if (!m) return null;
+    var fecha = new Date();
+    fecha.setHours(Number(m[1]), Number(m[2]), 0, 0);
+    var d = String(dia || "").toLowerCase();
+    if (d.indexOf("pasado") >= 0) fecha.setDate(fecha.getDate() + 2);
+    else if (d.indexOf("mañana") >= 0 || d.indexOf("manana") >= 0) fecha.setDate(fecha.getDate() + 1);
+    else if (d.indexOf("hoy") >= 0) {
+      if (fecha.getTime() <= Date.now()) fecha = new Date(Date.now() + 60 * 1000);
+    } else if (fecha.getTime() <= Date.now()) {
+      fecha.setDate(fecha.getDate() + 1);
+    }
+    return fecha;
+  }
+
+  var permisoNotificacionesPedido = false;
+  /* Programa la alarma de una tarea en el sistema. La tarea ya nace con
+     alarma=true (visible en la ficha); esto añade el aviso real del
+     teléfono si el puente lo expone: primero un método de alarma del
+     propio AiEngine si algún día existiera, y si no el plugin Capacitor
+     LocalNotifications, que ya está registrado en la APK. Nunca bloquea
+     el guardado: si el aviso no se puede programar, la tarea queda igual
+     con su alarma marcada y se avisa por consola y diagnóstico. */
+  function programarAlarma(tarea) {
+    if (!tarea || !tarea.alarma || !tarea.hora) return;
+    var paciente = porId(store.patients, tarea.patientId);
+    var fecha = fechaAlarma(tarea.hora, tarea.dia);
+    if (!fecha) return;
+    var titulo = "Tarea del servicio" + (paciente ? " · cama " + paciente.cama : "");
+    var cuerpo = tarea.texto + " a las " + tarea.hora + (tarea.dia ? " (" + tarea.dia + ")" : "") + ".";
+    try {
+      var pl = pluginAi();
+      var metodoAlarma = pl && (pl.scheduleAlarm || pl.programarAlarma || pl.setAlarm);
+      if (metodoAlarma) {
+        Promise.resolve(metodoAlarma.call(pl, {
+          id: String(tarea.id), taskId: tarea.id, titulo: titulo, title: titulo,
+          texto: cuerpo, body: cuerpo, hora: tarea.hora, dia: tarea.dia || null,
+          fecha: fecha.toISOString(), at: fecha.getTime(), epochMillis: fecha.getTime(),
+        })).catch(function () {});
+        return;
+      }
+      var ln = pluginNotificaciones();
+      if (ln && ln.schedule) {
+        var programar = function () {
+          Promise.resolve(ln.schedule({
+            notifications: [{
+              id: tarea.id,
+              title: titulo,
+              body: cuerpo,
+              schedule: { at: fecha, allowWhileIdle: true },
+            }],
+          })).catch(function (err) {
+            mostrarDiagnostico(null, "La tarea quedó creada con su alarma, pero el teléfono no aceptó programar el aviso: " + ((err && err.message) || err));
+          });
+        };
+        if (!permisoNotificacionesPedido && ln.checkPermissions && ln.requestPermissions) {
+          permisoNotificacionesPedido = true;
+          Promise.resolve(ln.checkPermissions()).then(function (estado) {
+            if (estado && estado.display === "granted") programar();
+            else return Promise.resolve(ln.requestPermissions()).then(programar);
+          }).catch(programar);
+        } else {
+          programar();
+        }
+      }
+    } catch (e) { /* la alarma marcada en la ficha no depende de esto */ }
+  }
+
+  function cancelarAlarma(tarea) {
+    try {
+      var pl = pluginAi();
+      if (pl && pl.cancelAlarm && tarea) {
+        Promise.resolve(pl.cancelAlarm({ id: String(tarea.id) })).catch(function () {});
+      }
+      var ln = pluginNotificaciones();
+      if (ln && ln.cancel && tarea) {
+        Promise.resolve(ln.cancel({ notifications: [{ id: tarea.id }] })).catch(function () {});
+      }
+    } catch (e) {}
+  }
+
+  function crearTarea(patientId, texto, hora, dia, alarma) {
+    var tarea = {
+      id: nextId("task"), patientId: patientId, texto: texto, hora: hora,
+      dia: dia || null, alarma: alarma !== false, enCalendario: false,
+      hecha: false, createdAt: ahora(),
+    };
+    store.tasks.push(tarea);
+    if (tarea.alarma) programarAlarma(tarea);
+    return tarea;
+  }
+
+  /* ----------------------------- validación ------------------------------ */
+  /* Los mismos límites que los esquemas del servidor, con los motivos en
+     español visibles en pantalla en vez de un error técnico. */
+  function textoObligatorio(valor, campo, maximo) {
+    var t = String(valor == null ? "" : valor).trim();
+    if (!t) throw new Error("Falta " + campo + ": escríbelo antes de guardar.");
+    if (t.length > maximo) throw new Error("El texto de " + campo + " es demasiado largo: acórtalo un poco.");
+    return t;
+  }
+  function textoOpcional(valor, maximo) {
+    var t = String(valor == null ? "" : valor).trim();
+    if (t.length > maximo) t = t.slice(0, maximo);
+    return t;
+  }
+  function idPositivo(valor, mensaje) {
+    var n = Number(valor);
+    if (!Number.isInteger(n) || n <= 0) throw new Error(mensaje);
+    return n;
   }
   function horaValida(h) {
     if (!h) return null;
@@ -116,617 +326,1746 @@
     if (hh > 23 || mm > 59) return null;
     return (hh < 10 ? "0" : "") + hh + ":" + (mm < 10 ? "0" : "") + mm;
   }
+  function quienDe(args) {
+    var a = args || {};
+    return {
+      nombre: textoOpcional(a.nombre, 80) || "Sin registrar",
+      email: textoOpcional(a.email, 120),
+      dispositivo: textoOpcional(a.dispositivo, 160) || "Dispositivo desconocido",
+      dispositivoId: textoOpcional(a.dispositivoId, 80) || "desconocido",
+    };
+  }
   function logAcceso(quien, resultado, intentos) {
-    store.adminLogs.unshift({ id: nextId("log"), nombre: quien.nombre || "Sin registrar", email: quien.email || "—", dispositivo: quien.dispositivo || "Dispositivo desconocido", dispositivoId: quien.dispositivoId || "desconocido", resultado: resultado, intentos: intentos || 0, createdAt: ahora() });
-    store.adminLogs = store.adminLogs.slice(0, 30);
-  }
-  function dispositivoId() {
-    var id = null;
-    try { id = localStorage.getItem("enf-cuba-device-id"); } catch (e) {}
-    if (!id) { id = "apk-" + Math.random().toString(36).slice(2, 10); try { localStorage.setItem("enf-cuba-device-id", id); } catch (e) {} }
-    return id;
-  }
-  function pluginAi() {
-    try { return (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.AiEngine) || null; } catch (e) { return null; }
+    store.adminLogs.unshift({
+      id: nextId("log"), nombre: quien.nombre, email: quien.email || "—",
+      dispositivo: quien.dispositivo, dispositivoId: quien.dispositivoId,
+      resultado: resultado, intentos: intentos || 0, createdAt: ahora(),
+    });
+    if (store.adminLogs.length > MAX_LOGS) store.adminLogs = store.adminLogs.slice(0, MAX_LOGS);
   }
 
-  function cuadroTranscripcion() {
-    var ta = document.getElementById("transcripcion-pase");
-    if (ta) return ta;
-    var areas = document.querySelectorAll("textarea");
-    for (var i = 0; i < areas.length; i++) if (areas[i].offsetParent !== null) return areas[i];
-    return areas[0] || null;
-  }
-  function enfocarCuadroTranscripcion() {
-    // Al pulsar Escuchar el cuadro queda enfocado solo: Whisper escribe
-    // ahí automáticamente, sin tocar el cuadro ni el micrófono del teclado.
-    setTimeout(function () {
-      var ta = cuadroTranscripcion();
-      if (ta) { try { ta.focus({ preventScroll: false }); } catch (e) { try { ta.focus(); } catch (e2) {} } }
-    }, 350);
-  }
-  function avisarErrorEscucha(msg) {
-    try {
-      store.chat.push({ id: nextId("chat"), autor: "ia", texto: "⚠️ " + msg, pendingNoteId: null, createdAt: ahora() });
-      guardar(store);
-    } catch (e) {}
-    mostrarDiagnostico(null, msg);
+  /* ------------------------------- getState ------------------------------ */
+  function propuestaGuardada() {
+    var p = store.session.propuesta;
+    if (!p || !Array.isArray(p.items)) return null;
+    p.items = p.items.map(function (item, indice) {
+      if (!item.id) item.id = "elemento-" + (indice + 1);
+      if (item.dia === undefined) item.dia = null;
+      return item;
+    });
+    if (!p.resueltos) p.resueltos = { notas: 0, tareas: 0, labs: 0, pendientes: 0, descartados: 0, rechazados: 0 };
+    if (!p.motor) p.motor = "qwen";
+    return p;
   }
 
-  /* --------------------------- datos iniciales ---------------------------- */
-  function sembrar() {
-    if (store.seeded) return false;
-    var p5 = { id: nextId("patient"), nombre: "María", segundoNombre: "Elena", primerApellido: "González", segundoApellido: "Pérez", cama: 5, diagnostico: "Neumonía adquirida en la comunidad", app: "Hipertensión arterial. Alergia a la penicilina." };
-    var p7 = { id: nextId("patient"), nombre: "José", segundoNombre: null, primerApellido: "Ramírez", segundoApellido: "Torres", cama: 7, diagnostico: "Posoperatorio de apendicectomía (segundo día)", app: "Sin antecedentes patológicos de interés." };
-    var p9 = { id: nextId("patient"), nombre: "Carmen", segundoNombre: "Luisa", primerApellido: "Hernández", segundoApellido: "Díaz", cama: 9, diagnostico: "Pielonefritis aguda", app: "Diabetes mellitus tipo 2. Litiasis renal previa." };
-    var p12 = { id: nextId("patient"), nombre: "Pedro", segundoNombre: null, primerApellido: "Martínez", segundoApellido: "Ruiz", cama: 12, diagnostico: "Insuficiencia cardíaca descompensada", app: "Cardiopatía isquémica. Fibrilación auricular." };
-    store.patients.push(p5, p7, p9, p12);
-    var hace3d = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString();
-    store.notes.push(
-      { id: nextId("note"), patientId: p5.id, texto: "Paciente con tos productiva y fiebre de 38,2 °C. Se mantiene oxigenoterapia y se vigila la saturación.", autor: "Lic. Yamila Torres", rol: "enfermeria", origen: "manual", addendaOfId: null, createdAt: ahora() },
-      { id: nextId("note"), patientId: p5.id, texto: "Se indica ceftriaxona 1 g EV cada 24 h y control de signos vitales cada 4 horas.", autor: "Dr. Reinier Cabrera", rol: "medicina", origen: "manual", addendaOfId: null, createdAt: ahora() },
-      { id: nextId("note"), patientId: p7.id, texto: "Posoperatorio sin complicaciones. Herida quirúrgica limpia y seca. Dolor controlado con dipirona.", autor: "Lic. Yamila Torres", rol: "enfermeria", origen: "manual", addendaOfId: null, createdAt: ahora() },
-      { id: nextId("note"), patientId: p9.id, texto: "Refiere dolor lumbar y disuria. Se canaliza vía periférica y se inicia hidratación parenteral.", autor: "Lic. Yamila Torres", rol: "enfermeria", origen: "manual", addendaOfId: null, createdAt: ahora() },
-      { id: nextId("note"), patientId: p12.id, texto: "Disnea en reposo y edemas en miembros inferiores. Se coloca en posición de Fowler y se administra furosemida según indicación.", autor: "Dr. Reinier Cabrera", rol: "medicina", origen: "manual", addendaOfId: null, createdAt: ahora() }
-    );
-    store.tasks.push(
-      { id: nextId("task"), patientId: p5.id, texto: "Administrar ceftriaxona 1 g EV", hora: "09:00", alarma: true, enCalendario: false, hecha: false, createdAt: ahora() },
-      { id: nextId("task"), patientId: p5.id, texto: "Control de signos vitales", hora: "10:00", alarma: true, enCalendario: false, hecha: false, createdAt: ahora() },
-      { id: nextId("task"), patientId: p7.id, texto: "Toma de muestra de laboratorio (control posoperatorio)", hora: "06:30", alarma: true, enCalendario: false, hecha: true, createdAt: hace3d },
-      { id: nextId("task"), patientId: p9.id, texto: "Control de diuresis", hora: "13:00", alarma: true, enCalendario: false, hecha: false, createdAt: ahora() },
-      { id: nextId("task"), patientId: p12.id, texto: "Extracción de sangre para ionograma", hora: "07:00", alarma: true, enCalendario: false, hecha: true, createdAt: hace3d }
-    );
-    store.labs.push(
-      { id: nextId("lab"), patientId: p5.id, examen: "Hemograma completo", resultado: "Leucocitos 14,2 ×10⁹/L", referencia: "4,5 – 11,0 ×10⁹/L", estado: "alterado", recibidoEn: "07:40" },
-      { id: nextId("lab"), patientId: p5.id, examen: "Proteína C reactiva", resultado: "86 mg/L", referencia: "< 10 mg/L", estado: "alterado", recibidoEn: "07:40" },
-      { id: nextId("lab"), patientId: p9.id, examen: "Urocultivo", resultado: "En proceso", referencia: "—", estado: "normal", recibidoEn: "08:15" },
-      { id: nextId("lab"), patientId: p9.id, examen: "Creatinina", resultado: "92 µmol/L", referencia: "49 – 90 µmol/L", estado: "alterado", recibidoEn: "08:15" },
-      { id: nextId("lab"), patientId: p12.id, examen: "Ionograma", resultado: "K⁺ 3,4 mmol/L · Na⁺ 138 mmol/L", referencia: "K⁺ 3,5 – 5,1 · Na⁺ 136 – 145 mmol/L", estado: "alterado", recibidoEn: "07:55" }
-    );
-    store.chat.push({ id: nextId("chat"), autor: "ia", texto: SALUDO_IA, pendingNoteId: null, createdAt: ahora() });
-    store.seeded = true;
-    guardar(store);
-    return true;
-  }
-
-  /* ------------------------------ getState -------------------------------- */
   function getState() {
     var hace2d = Date.now() - 2 * 24 * 60 * 60 * 1000;
     var a = store.admin;
+    var pendientes = store.pendingNotes.slice(-100);
+    var descartados = store.discarded.slice(-100);
+    var chat = store.chat.slice(-100);
     return {
-      seeded: store.seeded || store.patients.length > 0,
-      patients: store.patients.slice().sort(function (x, y) { return x.cama - y.cama; }),
-      notes: store.notes.slice(),
-      tasks: store.tasks.slice().sort(function (x, y) { return x.hora < y.hora ? -1 : 1; }),
-      labs: store.labs.slice(),
-      pendingNotes: store.pendingNotes.slice(),
-      discarded: store.discarded.slice(),
-      chat: store.chat.slice(),
-      session: { estado: store.session.estado, audioBorrado: store.session.audioBorrado, demoCorrida: store.session.demoCorrida, borrador: store.session.borrador || "", ultimoProcesado: store.session.ultimoProcesado },
-      stats: store.stats,
-      cleanupCandidates: store.tasks.filter(function (t) { return t.hecha && new Date(t.createdAt).getTime() < hace2d; }),
-      profile: store.profile,
-      admin: { email: a.email, pinPendiente: Boolean(a.pin), pinExpiraEn: a.pinExpiraEn, intentosRestantes: Math.max(0, 3 - a.intentosFallidos), bloqueado: a.bloqueado, dispositivoVinculado: a.dispositivoVinculado, ultimoAcceso: a.ultimoAcceso, sesionNombre: a.sesionNombre, sesionDispositivo: a.sesionDispositivo, sesionDispositivoId: a.sesionDispositivoId, sesionDesde: a.sesionDesde, verificadoNombre: a.verificadoNombre, verificadoDispositivo: a.verificadoDispositivo, verificadoDispositivoId: a.verificadoDispositivoId },
-      sync: store.sync,
-      adminLogs: store.adminLogs.slice(0, 30)
+      /* Instalación nueva EN CERO: seeded=false y todo vacío, sin ningún
+         dato ficticio. Solo pasa a true cuando ya hay uso real. */
+      seeded: store.patients.length > 0 || store.baseCreada,
+      patients: store.patients.slice().sort(function (x, y) { return x.cama - y.cama; }).map(function (p) {
+        return {
+          id: p.id, nombre: p.nombre, segundoNombre: p.segundoNombre || null,
+          primerApellido: p.primerApellido, segundoApellido: p.segundoApellido,
+          cama: p.cama, edad: p.edad == null ? null : p.edad,
+          diagnostico: p.diagnostico, app: p.app,
+          alergias: p.alergias && String(p.alergias).trim() ? p.alergias : "No refiere",
+        };
+      }),
+      notes: store.notes.slice().sort(function (x, y) { return x.id - y.id; }).map(function (n) {
+        return {
+          id: n.id, patientId: n.patientId, texto: n.texto, autor: n.autor,
+          rol: n.rol === "medicina" ? "medicina" : "enfermeria",
+          origen: n.origen === "ia" ? "ia" : "manual",
+          createdAt: n.createdAt, updatedAt: n.updatedAt || null,
+        };
+      }),
+      tasks: store.tasks.slice().sort(function (x, y) { return x.hora < y.hora ? -1 : x.hora > y.hora ? 1 : x.id - y.id; }).map(mapTask),
+      labs: store.labs.slice().sort(function (x, y) { return x.id - y.id; }).map(function (l) {
+        return {
+          id: l.id, patientId: l.patientId, examen: l.examen, resultado: l.resultado,
+          referencia: l.referencia, estado: l.estado, recibidoEn: l.recibidoEn,
+          updatedAt: l.updatedAt || null,
+        };
+      }),
+      pendingNotes: pendientes.map(function (p) {
+        return {
+          id: p.id, texto: p.texto, horaSugerida: p.horaSugerida || null,
+          tareaSugerida: p.tareaSugerida || null, dia: p.dia || null, createdAt: p.createdAt,
+        };
+      }),
+      discarded: descartados.map(function (d) {
+        return { id: d.id, texto: d.texto, motivo: d.motivo, createdAt: d.createdAt };
+      }),
+      chat: chat.map(function (m) {
+        return {
+          id: m.id, autor: m.autor, texto: m.texto,
+          pendingNoteId: m.pendingNoteId == null ? null : m.pendingNoteId,
+          createdAt: m.createdAt,
+        };
+      }),
+      pendingNotesTotal: store.pendingNotes.length,
+      discardedTotal: store.discarded.length,
+      chatTotal: store.chat.length,
+      session: {
+        estado: store.session.estado,
+        audioBorrado: Boolean(store.session.audioBorrado),
+        demoCorrida: Boolean(store.session.demoCorrida),
+        borrador: store.session.borrador || "",
+        propuesta: propuestaGuardada(),
+        ultimoProcesado: store.session.ultimoProcesado || null,
+      },
+      stats: {
+        altas: store.stats.altas, notasRegistradas: store.stats.notasRegistradas,
+        tareasCompletadas: store.stats.tareasCompletadas,
+        minutosAhorrados: store.stats.minutosAhorrados,
+      },
+      cleanupCandidates: store.tasks
+        .filter(function (t) { return t.hecha && new Date(t.createdAt).getTime() < hace2d; })
+        .map(mapTask),
+      profile: store.profile ? {
+        nombre: store.profile.nombre,
+        profesion: store.profile.profesion === "medicina" ? "medicina" : "enfermeria",
+        consentimiento: Boolean(store.profile.consentimiento),
+        registradoEn: store.profile.registradoEn,
+        ultimaActividad: store.profile.ultimaActividad,
+        diasUso: store.profile.diasUso, acciones: store.profile.acciones,
+      } : null,
+      admin: {
+        email: a.email, pinPendiente: Boolean(a.pin), pinExpiraEn: a.pinExpiraEn,
+        intentosRestantes: Math.max(0, 3 - a.intentosFallidos),
+        bloqueado: Boolean(a.bloqueado),
+        dispositivoVinculado: Boolean(a.dispositivoVinculado),
+        ultimoAcceso: a.ultimoAcceso, sesionNombre: a.sesionNombre,
+        sesionDispositivo: a.sesionDispositivo,
+        sesionDispositivoId: a.sesionDispositivoId, sesionDesde: a.sesionDesde,
+        verificadoNombre: a.verificadoNombre,
+        verificadoDispositivo: a.verificadoDispositivo,
+        verificadoDispositivoId: a.verificadoDispositivoId,
+      },
+      sync: { modo: store.sync.modo, ultimaSincronizacion: store.sync.ultimaSincronizacion },
+      adminLogs: store.adminLogs.slice(0, 30),
     };
   }
-  function bumpStats(notas, minutos) {
-    store.stats.notasRegistradas += notas || 0;
-    store.stats.minutosAhorrados += minutos || 0;
-  }
-  function porCama(cama) { return store.patients.find(function (p) { return p.cama === cama; }) || null; }
-  /* Cuando una nota pendiente se asigna o se elimina, los mensajes del chat
-     que la referenciaban (pendingNoteId) quedaban huérfanos y la UI podía
-     intentar abrir una nota que ya no existe. */
-  function limpiarReferenciasPendientes() {
-    var vivos = {};
-    store.pendingNotes.forEach(function (p) { vivos[p.id] = true; });
-    store.chat.forEach(function (m) { if (m.pendingNoteId != null && !vivos[m.pendingNoteId]) m.pendingNoteId = null; });
+  function mapTask(t) {
+    return {
+      id: t.id, patientId: t.patientId, texto: t.texto, hora: t.hora,
+      dia: t.dia || null, alarma: Boolean(t.alarma),
+      enCalendario: Boolean(t.enCalendario), hecha: Boolean(t.hecha),
+      createdAt: t.createdAt,
+    };
   }
 
-  /* ------------- Qwen en el teléfono (mismo prompt del prototipo) ---------- */
-  function promptQwen(transcripcion) {
-    var lista = store.patients.map(function (p) { return "cama " + p.cama + ": " + nombreDe(p) + " — " + p.diagnostico; }).join("\n");
-    return [
-      "Eres el módulo que resume el pase de guardia de una sala hospitalaria en Cuba para una enfermera.",
-      "Recibes la transcripción de lo que se dijo en el pase y la lista de pacientes de la sala. Tu trabajo:",
-      "1) Separa la transcripción en fragmentos. Solo es clínico lo vinculado a un paciente: cama, nombre, diagnóstico, medicamento, dosis, examen, laboratorio, quirófano, procedimiento, tarea u hora. La conversación personal, los chistes y las quejas van a «descartados», cada uno con su motivo breve.",
-      "2) Si un fragmento clínico menciona una cama o un nombre de la lista, va a «notasAsignadas» con esa cama. Redacta «nota» como nota clínica breve y fiel a lo dicho, en tercera persona: NO inventes dosis, datos ni camas que no se dijeron.",
-      "3) Si un fragmento es clínico pero no se puede saber de qué paciente es, va a «notasSinAsignar»: «nota» redactada igual y «textoOriginal» con el fragmento tal como se dijo.",
-      "4) Si un fragmento trae una acción con hora (curación, recogida, toma de muestra, administración…), rellena «tarea» con la acción en infinitivo breve y «hora» en formato HH:MM de 24 horas (convierte «las once y media» en 11:30 y «las siete de la tarde» en 19:00). Si no hay tarea con hora, ambos en null.",
-      "5) «resumenBreve»: una sola frase con el total de lo procesado.",
-      "6) NO partas un mismo fragmento en dos: si una frase menciona una cama y dentro de la misma frase trae una tarea con hora, todo va junto en UN solo elemento de «notasAsignadas» con esa cama, su «tarea» y su «hora». Nunca repitas esa misma tarea también en «notasSinAsignar».",
-      "Devuelve SOLO un JSON con esta forma: {\"notasAsignadas\":[{\"cama\":5,\"nota\":\"...\",\"tarea\":null,\"hora\":null}],\"notasSinAsignar\":[{\"nota\":\"...\",\"textoOriginal\":\"...\",\"tarea\":null,\"hora\":null}],\"descartados\":[{\"texto\":\"...\",\"motivo\":\"...\"}],\"resumenBreve\":\"...\"}",
-      "",
-      "Pacientes de la sala:", lista, "",
-      "Transcripción del pase:", transcripcion
-    ].join("\n");
+  /* ============ capa rápida local de análisis (sin IA) =================== */
+  /* La misma capa que acompaña a Qwen en el cliente y en el servidor: si
+     Qwen no responde en el teléfono, esta analiza el texto dictado al
+     instante, sin internet, y la propuesta llega igual al chat para que la
+     enfermera acepte o descarte nota a nota antes de anotarse nada. No
+     inventa datos: separa por cama o nombre dicho, reconoce tareas con
+     día u hora y laboratorio, hereda la cama solo entre fragmentos
+     clínicos seguidos y lo que no es de los pacientes lo propone descartar.
+     Una tarea clínica a medio entender nunca se descarta: queda pendiente
+     de preguntar. La enfermera confirma siempre. */
+  var NUMEROS_HABLADOS = {
+    una: 1, uno: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6,
+    siete: 7, ocho: 8, nueve: 9, diez: 10, once: 11, doce: 12,
+    trece: 13, catorce: 14, quince: 15, dieciseis: 16, diecisiete: 17,
+    dieciocho: 18, diecinueve: 19, veinte: 20, veintiuna: 21,
+    veintiuno: 21, veintidos: 22, veintitres: 23, veinticuatro: 24,
+    veinticinco: 25, veintiseis: 26, veintisiete: 27, veintiocho: 28,
+    veintinueve: 29, treinta: 30,
+  };
+  function sinAcentos(texto) {
+    return String(texto || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
   }
+  var EXAMENES_LAB = [
+    "hemoglobina", "hemo globina", "emo globina", "hemograma", "emo grama",
+    "hemo grama", "urocultivo", "uro cultivo", "hemocultivo", "emo cultivo",
+    "coprocultivo", "glicemia", "glice mia", "creatinina", "leucocitos",
+    "plaquetas", "urea", "sodio", "potasio", "calcio", "bilirrubina",
+    "transaminasas", "coagulacion", "gasometria", "cultivo", "vdrl",
+    "proteinas totales", "albumina", "amilasa", "lipasa", "troponina",
+    "eritrosedimentacion", "examen de orina", "heces fecales", "pcr",
+  ];
+  var PALABRAS_CLINICAS = [
+    "dolor", "fiebre", "febril", "temperatura", "presion", "tension",
+    "saturacion", "pulso", "frecuencia", "respiracion", "disnea",
+    "dis nea", "tos", "vomito", "diarrea", "sangrado", "hemorragia",
+    "edema", "herida", "curacion", "sonda", "cateter", "venoclisis",
+    "veno clisis", "antibiotico", "antibioticoterapia", "medicamento",
+    "dosis", "miligramo", "suero", "hidratacion", "diuresis", "diu resis",
+    "orina", "salon de operaciones", "quirofano", "cirugia", "operacion",
+    "posoperatorio", "alta medica", "ingreso", "traslado", "interconsulta",
+    "radiografia", "ultrasonido", "ecografia", "tomografia", "biopsia",
+    "transfusion", "oxigeno", "nebulizacion", "inyeccion", "vacuna",
+    "signos vitales", "consciente", "inconsciente", "convulsion",
+    "mareo", "nausea", "escalofrio", "sudoracion", "palidez", "ictericia",
+    "abdomen", "torax", "pulmon", "corazon", "rinon", "higado",
+    "neumonia", "neumo nia", "pielonefritis", "pielone fritiz",
+    "apendicitis", "infeccion", "sepsis", "diabetes", "hipertension",
+    "hipotension", "taquicardia", "bradicardia", "hipoglicemia",
+    "hiperglicemia", "laboratorio", "muestra", "resultado", "examen",
+    "paciente", "cama", "sala", "servicio", "terapia", "guardia", "evolucion", "diagnostico",
+    "sangre", "extraer", "extraccion", "muestra de laboratorio",
+    "salon", "operaciones", "pendiente de operar", "bajar al salon",
+  ];
+  var VERBOS_TAREA = [
+    "recoger", "administrar", "poner", "tomar", "realizar", "hacer",
+    "revisar", "cambiar", "medir", "pesar", "banar", "curar", "curacion",
+    "canalizar", "retirar", "llevar", "trasladar", "preparar", "aplicar",
+    "inyectar", "nebulizar", "aspirar", "movilizar", "levantar", "sentar",
+    "alimentar", "controlar", "valorar", "evaluar", "extraer", "sacar",
+    "bajar", "subir", "operar", "intervenir", "ingresar", "vigilar",
+  ];
+  /* Los verbos dictados suelen venir con pronombre pegado («extraerle»,
+     «sacarle», «llevarlo»): se busca por la raíz, no por la palabra exacta,
+     porque con la palabra exacta la tarea del hemograma de mañana no
+     nacía y, sin tarea, tampoco nacía su alarma. */
+  var RAIZ_VERBO_TAREA = new RegExp("\\b(?:" + VERBOS_TAREA.join("|") + ")\\w*\\b");
+
+  function horaHablada(textoNorm) {
+    var digital = textoNorm.match(/\b(\d{1,2}):(\d{2})\b/);
+    if (digital) {
+      var hd = Number(digital[1]), md = Number(digital[2]);
+      if (hd <= 23 && md <= 59) return (hd < 10 ? "0" : "") + hd + ":" + (md < 10 ? "0" : "") + md;
+    }
+    var numeros = "una|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce";
+    var m = textoNorm.match(new RegExp(
+      "\\ba\\s+las?\\s+(\\d{1,2}|" + numeros + ")(?:\\s+y\\s+(media|cuarto|\\d{1,2}))?(?:\\s+de la\\s+(tarde|noche|manana|madrugada))?\\b"
+    )) || textoNorm.match(new RegExp(
+      "\\b(\\d{1,2}|" + numeros + ")(?:\\s+y\\s+(media|cuarto|\\d{1,2}))\\s+de la\\s+(tarde|noche|manana|madrugada)\\b|\\b(\\d{1,2}|" + numeros + ")\\s+de la\\s+(tarde|noche|manana|madrugada)\\b"
+    ));
+    if (!m) return "";
+    var horaTexto = m[1] || m[4];
+    var parteDelDia = m[3] || m[5];
+    if (!horaTexto) return "";
+    var h = /^\d+$/.test(horaTexto) ? Number(horaTexto) : (NUMEROS_HABLADOS[horaTexto] || 0);
+    if (h === 0 || h > 23) return "";
+    var minutos = m[2] === "media" ? 30 : m[2] === "cuarto" ? 15 : m[2] ? Number(m[2]) : 0;
+    if (minutos > 59) return "";
+    if ((parteDelDia === "tarde" || parteDelDia === "noche") && h < 12) h += 12;
+    if (parteDelDia === "manana" && h === 12) h = 0;
+    return (h < 10 ? "0" : "") + h + ":" + (minutos < 10 ? "0" : "") + minutos;
+  }
+
+  /* Día dicho para una tarea. Ojo: «de la mañana» es la parte del día de
+     la hora, no «mañana» como día siguiente; se retira antes de buscar. */
+  function diaHablado(textoNorm) {
+    var sinParteDelDia = textoNorm.replace(/\bde la manana\b/g, " ");
+    if (/\bpasado manana\b/.test(sinParteDelDia)) return "pasado mañana";
+    if (/\b(manana|dia de manana|al otro dia|dia siguiente)\b/.test(sinParteDelDia)) return "mañana";
+    if (/\bhoy\b/.test(sinParteDelDia)) return "hoy";
+    return "";
+  }
+
+  function analizarLocal(transcripcion, patients) {
+    /* Separación pensada para el pase real, rápido y sin pausas claras:
+       cada tarea con su día u hora es un fragmento propio. Así, «mañana a
+       las siete hay que extraerle sangre para el hemograma y mañana a las
+       nueve tiene salón de operaciones» son DOS tareas, no una sola y otra
+       a medias. Las comas de una misma tarea no la parten. */
+    var frases = String(transcripcion)
+      .split(/(?<=[.!?…])\s+|\n+/)
+      .map(function (f) { return f.trim(); })
+      .filter(function (f) { return f.length > 1; });
+    var clausulas = [];
+    var inicioTarea =
+      "(?:mañana|manana|al otro día|al otro dia|a las?|hay que|tiene|va|debe|extraer\\w*|sacar\\w*|llevar\\w*|preparar\\w*|recoger\\w*|bajar\\w*|curación|curacion|hemograma|salón|salon|administrar\\w*|cama)";
+    frases.forEach(function (frase) {
+      var porConjuncion = frase.split(new RegExp(
+        "\\s+(?:y|además|ademas|también|tambien|luego|después|despues)\\s+(?=(?:el|la|los|las|un|una|se|" + inicioTarea + ")\\b)", "i"
+      ));
+      porConjuncion.forEach(function (parte) {
+        var porComa = parte.split(new RegExp("[,;]\\s+(?=(?:" + inicioTarea + "|oye|qué|que bueno)\\b)", "i"));
+        porComa.forEach(function (trozo) {
+          var t = trozo.trim().replace(/[.!?…]+$/, "");
+          if (t.length > 1) clausulas.push(t);
+        });
+      });
+    });
+
+    /* Continuaciones sueltas («hemograma», «a las siete») se unen a lo
+       anterior; una cláusula que solo identifica la cama se une a la
+       siguiente. Las muletillas no son fragmentos. */
+    var unidas = [];
+    clausulas.forEach(function (clausula) {
+      var norm = sinAcentos(clausula).trim();
+      if (/^(oye|bueno|eh|mira|vale|ok|aja)$/.test(norm)) return;
+      var anterior = unidas[unidas.length - 1];
+      var esContinuacion =
+        /^(a las?|de la (manana|tarde|noche)|hemograma|urocultivo|hemoglobina)$/.test(norm) ||
+        /^a las? \S+(\s+\S+){0,3}$/.test(norm);
+      if (anterior && esContinuacion) {
+        unidas[unidas.length - 1] = anterior + ", " + clausula;
+        return;
+      }
+      if (
+        anterior &&
+        /^cama\s+\S+(\s+[a-z]+){0,4}$/.test(sinAcentos(anterior).trim()) &&
+        !PALABRAS_CLINICAS.some(function (w) { return w !== "cama" && sinAcentos(anterior).indexOf(w) >= 0; })
+      ) {
+        unidas[unidas.length - 1] = anterior + ", " + clausula;
+      } else {
+        unidas.push(clausula);
+      }
+    });
+
+    var fragmentos = [];
+    unidas.forEach(function (clausula) {
+      var norm = sinAcentos(clausula);
+      var cama = 0;
+      var camaMatch = norm.match(
+        /\bcama\s+(\d{1,3}|una|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|trece|catorce|quince|dieciseis|diecisiete|dieciocho|diecinueve|veinte|veintiuna|veintiuno|veintidos|veintitres|veinticuatro|veinticinco|veintiseis|veintisiete|veintiocho|veintinueve|treinta)\b/
+      );
+      if (camaMatch && camaMatch[1]) {
+        cama = /^\d+$/.test(camaMatch[1]) ? Number(camaMatch[1]) : (NUMEROS_HABLADOS[camaMatch[1]] || 0);
+      }
+      if (cama === 0) {
+        for (var i = 0; i < patients.length; i++) {
+          var nombre = sinAcentos(patients[i].nombre);
+          var apellido = sinAcentos(patients[i].primerApellido);
+          if (norm.indexOf(nombre + " " + apellido) >= 0 || new RegExp("\\b" + nombre + "\\b").test(norm)) {
+            cama = patients[i].cama;
+            break;
+          }
+        }
+      }
+      var examen = EXAMENES_LAB.find(function (e) { return norm.indexOf(e) >= 0; });
+      var hora = horaHablada(norm);
+      var dia = diaHablado(norm);
+      var esEvento =
+        /(salon de operaciones|quirofano|curacion|traslado|interconsulta|radiografia|ultrasonido|ecografia|tomografia|biopsia|transfusion|alta medica|operacion|cirugia)/.test(norm);
+      var hayAccion =
+        RAIZ_VERBO_TAREA.test(norm) || esEvento ||
+        Boolean(examen && /(sangre|muestra|extraer\w*|sacar\w*|toma)/.test(norm));
+      /* Una acción con día u hora que no se entiende del todo NUNCA se
+         descarta: queda clínica y, si falta la cama, pendiente de
+         preguntar. Descartar solo lo claramente ajeno al hospital. */
+      var accionConHorario = Boolean((hora || dia) && (hayAccion || /\b(hay que|tiene|va|debe|pendiente)\b/.test(norm)));
+      /* Conversación ajena aunque mencione el servicio («qué bueno está el
+         café del servicio»): sin cama dicha, examen ni tarea con horario,
+         se propone descartar, nunca se hereda la cama anterior. */
+      var esConversacionAjena =
+        /(cafe|turno del fin de semana|fin de semana|cumpleanos|fiesta|futbol|pelicula|comida de la casa|chiste|broma)/.test(norm) &&
+        cama === 0 && !examen && !accionConHorario;
+      var esClinico =
+        !esConversacionAjena &&
+        (cama > 0 || Boolean(examen) || accionConHorario ||
+          PALABRAS_CLINICAS.some(function (w) { return norm.indexOf(w) >= 0; }) ||
+          RAIZ_VERBO_TAREA.test(norm));
+      if (!esClinico) {
+        fragmentos.push({
+          tipo: "descartado", cama: 0, nota: "", original: clausula.slice(0, 300),
+          tarea: "", hora: "", dia: "", soloTarea: false,
+          motivo: "No es información de los pacientes ni del hospital.",
+          labExamen: "", labResultado: "", labEstado: "sin", correccion: "",
+        });
+        return;
+      }
+
+      var tarea = "";
+      if ((hora || dia) && hayAccion) {
+        if (/hemograma|emo grama|hemo grama/.test(norm) && /(sangre|muestra|extraer\w*|sacar\w*|toma)/.test(norm)) {
+          tarea = "Extraer sangre para hemograma";
+        } else if (/salon de operaciones|quirofano/.test(norm)) {
+          tarea = /recoger\w*/.test(norm)
+            ? "Recoger en el salón de operaciones"
+            : "Llevar al salón de operaciones";
+        } else {
+          tarea = clausula
+            .replace(/^\s*cama\s+\S+\s*,?\s*/i, "")
+            .replace(/\b(mañana|manana|al otro día|al otro dia|hoy)\b/gi, "")
+            .replace(/\bhay que\b/gi, "")
+            .replace(/\btiene pendiente\b/gi, "")
+            .replace(/\btiene que\b/gi, "")
+            .replace(/\ba las?\s+(\d{1,2}(:\d{2})?|una|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce)(\s+y\s+(media|cuarto|\d{1,2}))?(\s+de la\s+(tarde|noche|mañana|madrugada))?/gi, "")
+            .replace(/\s+/g, " ")
+            .replace(/^[\s,;:.-]+|[\s,;:.-]+$/g, "")
+            .trim();
+          tarea = tarea.charAt(0).toUpperCase() + tarea.slice(1);
+        }
+      }
+
+      /* Laboratorio: examen con resultado dicho o muestra pendiente.
+         Ordenar extraer sangre mañana para un hemograma es TAREA con
+         alarma, no un resultado de laboratorio. */
+      var labExamen = "", labResultado = "", labEstado = "sin";
+      var esExtraccionProgramada = Boolean(tarea && examen && /(sangre|muestra|extraer)/.test(norm));
+      if (examen && !esExtraccionProgramada) {
+        var numero = norm.match(/\b(?:en|de|es|salio en|dio)\s+(\d+(?:[.,]\d+)?)\b/);
+        var pendiente = /pendiente|en proceso|esperando|todavia no|aun no/.test(norm);
+        var valor = norm.match(/\b(negativo|positivo|normal|alterado|alto|bajo)\b/);
+        if (numero && numero[1]) {
+          labExamen = examen;
+          labResultado = numero[1];
+          labEstado = valor && valor[1] === "normal" ? "normal"
+            : valor && (valor[1] === "alterado" || valor[1] === "alto" || valor[1] === "bajo") ? "alterado"
+            : "pendiente";
+        } else if (pendiente) {
+          labExamen = examen;
+          labResultado = "pendiente";
+          labEstado = "pendiente";
+        } else if (valor && valor[1]) {
+          labExamen = examen;
+          labResultado = valor[1];
+          labEstado = valor[1] === "normal" || valor[1] === "negativo" ? "normal"
+            : valor[1] === "alterado" || valor[1] === "alto" || valor[1] === "bajo" ? "alterado"
+            : "pendiente";
+        }
+      }
+      var nota = clausula.charAt(0).toUpperCase() + clausula.slice(1);
+      fragmentos.push({
+        tipo: "clinico", cama: cama, nota: nota.slice(0, 300),
+        original: clausula.slice(0, 300), tarea: tarea.slice(0, 120),
+        hora: tarea ? hora : "", dia: tarea ? dia : "",
+        soloTarea: Boolean(tarea && (hora || dia)), motivo: "",
+        labExamen: labExamen, labResultado: labResultado,
+        labEstado: labEstado, correccion: "",
+      });
+    });
+    return fragmentos;
+  }
+
+  /* Red determinista de términos partidos por el dictado («a febril»,
+     «emo grama», «uro cultivo»…): la propuesta lleva el término correcto
+     aunque Qwen lo deje pasar. Solo formas partidas inequívocas de una
+     lista cerrada; nunca cifras, dosis ni horas, y «textoOriginal»
+     conserva lo dictado. */
+  var TERMINOS_PARTIDOS = [
+    [/\bantibiótico terapia\b/gi, "antibioticoterapia"],
+    [/\banti biótico terapia\b/gi, "antibioticoterapia"],
+    [/\banti biótico\b/gi, "antibiótico"],
+    [/\ba febril\b/gi, "afebril"],
+    [/\bemo grama\b/gi, "hemograma"],
+    [/\bhemo grama\b/gi, "hemograma"],
+    [/\bemo cultivo\b/gi, "hemocultivo"],
+    [/\bhemo cultivo\b/gi, "hemocultivo"],
+    [/\buro cultivo\b/gi, "urocultivo"],
+    [/\bcopro cultivo\b/gi, "coprocultivo"],
+    [/\bdiu resis\b/gi, "diuresis"],
+    [/\bglice mía\b/gi, "glicemia"],
+    [/\bglice mia\b/gi, "glicemia"],
+    [/\bcreati nina\b/gi, "creatinina"],
+    [/\bleuco citos\b/gi, "leucocitos"],
+    [/\bplaque tas\b/gi, "plaquetas"],
+    [/\bemo globina\b/gi, "hemoglobina"],
+    [/\bhemo globina\b/gi, "hemoglobina"],
+    [/\bpielone fritiz\b/gi, "pielonefritis"],
+    [/\bpielone fritis\b/gi, "pielonefritis"],
+    [/\bneumo nía\b/gi, "neumonía"],
+    [/\bdis nea\b/gi, "disnea"],
+    [/\btaqui cardia\b/gi, "taquicardia"],
+    [/\bbradi cardia\b/gi, "bradicardia"],
+    [/\bhiper tensión\b/gi, "hipertensión"],
+    [/\bhipo tensión\b/gi, "hipotensión"],
+    [/\bhipo glicemia\b/gi, "hipoglicemia"],
+    [/\bhiper glicemia\b/gi, "hiperglicemia"],
+    [/\bgaso metría\b/gi, "gasometría"],
+    [/\belectro cardiograma\b/gi, "electrocardiograma"],
+    [/\bveno clisis\b/gi, "venoclisis"],
+    [/\bsalón de operacione\b/gi, "salón de operaciones"],
+  ];
+  function corregirTerminos(texto) {
+    var salida = String(texto || "");
+    TERMINOS_PARTIDOS.forEach(function (par) {
+      salida = salida.replace(par[0], function (coincidencia) {
+        return coincidencia.charAt(0) === coincidencia.charAt(0).toUpperCase()
+          ? par[1].charAt(0).toUpperCase() + par[1].slice(1)
+          : par[1];
+      });
+    });
+    return salida;
+  }
+
+  function palabrasDe(texto) {
+    return sinAcentos(texto)
+      .replace(/[^a-z0-9 ]/g, " ")
+      .split(/\s+/)
+      .filter(function (w) {
+        return w.length > 2 &&
+          ["las", "los", "una", "uno", "para", "por", "con", "sin", "que", "hay", "manana", "tiene", "tienen", "debe", "deben", "siete", "ocho", "nueve", "diez", "once", "doce"].indexOf(w) < 0 &&
+          !/^\d+$/.test(w);
+      });
+  }
+  /* ¿La «nota» es en realidad solo la frase de la tarea («Curación de la
+     herida a las 23:30»)? Si casi todo lo que dice ya está en la tarea, no
+     es una observación nueva y no debe crear una nota aparte al aceptar. */
+  function notaEsSoloLaTarea(nota, tarea) {
+    var deLaNota = palabrasDe(nota);
+    if (deLaNota.length === 0) return true;
+    var deLaTarea = palabrasDe(tarea);
+    var dentro = deLaNota.filter(function (w) {
+      return deLaTarea.some(function (t) {
+        return t === w || t.indexOf(w.slice(0, 6)) === 0 || w.indexOf(t.slice(0, 6)) === 0;
+      });
+    }).length;
+    return dentro / deLaNota.length >= 0.7;
+  }
+
+  /* Construye la propuesta nota a nota desde los fragmentos (de Qwen o de
+     la capa local), con las mismas reglas del servidor: herencia de cama
+     solo entre fragmentos clínicos seguidos (un descartado o un pendiente
+     la corta), términos recuperados, tarea con hora y alarma al aceptarla
+     y laboratorio solo si se dijo examen con resultado o pendiente. */
+  function construirPropuesta(fragmentos, motor) {
+    var notasDetectadas = fragmentos.filter(function (f) { return f.tipo === "clinico"; }).length;
+    var limitados = Math.max(0, fragmentos.length - MAX_FRAGMENTOS);
+    var items = [];
+    var correcciones = 0;
+    var ultimaCama = null;
+    var herenciaDisponible = false;
+
+    fragmentos.slice(0, MAX_FRAGMENTOS).forEach(function (f, indice) {
+      if (f.tipo === "descartado") {
+        items.push({
+          id: "elemento-" + (indice + 1), destino: "descartado", cama: null,
+          paciente: null, patientId: null, nota: null, crearNota: false,
+          tarea: null, hora: null, dia: null, laboratorio: null,
+          textoOriginal: f.original,
+          motivo: String(f.motivo || "").trim() || "No es información clínica; no genera nota.",
+          correccion: null,
+        });
+        herenciaDisponible = false;
+        return;
+      }
+      var hora = horaValida(String(f.hora || "").trim() || null);
+      var tareaCruda = String(f.tarea || "").trim() || null;
+      var tarea = tareaCruda ? corregirTerminos(tareaCruda) : null;
+      var notaCruda = String(f.nota || "").trim() || f.original;
+      var nota = corregirTerminos(notaCruda);
+      var correccionDeterminista = nota !== notaCruda || (tarea !== null && tarea !== tareaCruda);
+      var correccion = String(f.correccion || "").trim() ||
+        (correccionDeterminista ? "término mal dictado recuperado" : null);
+      if (correccion) correcciones += 1;
+      var cama = null, heredada = false;
+      if (f.cama > 0) cama = f.cama;
+      else if (herenciaDisponible && ultimaCama !== null) { cama = ultimaCama; heredada = true; }
+      var patient = cama !== null ? porCama(cama) : null;
+      if (!patient || cama === null) {
+        items.push({
+          id: "elemento-" + (indice + 1), destino: "pendiente", cama: null,
+          paciente: null, patientId: null, nota: nota, crearNota: true,
+          tarea: tarea, hora: hora, dia: String(f.dia || "").trim() || null,
+          laboratorio: null, textoOriginal: f.original,
+          motivo: f.cama > 0
+            ? "Se dijo la cama " + f.cama + ", pero no hay ningún paciente registrado en esa cama."
+            : "No se dijo la cama ni el nombre del paciente.",
+          correccion: correccion,
+        });
+        herenciaDisponible = false;
+        return;
+      }
+      var esTareaSueltaConsecutiva = Boolean(
+        tarea && (hora || String(f.dia || "").trim()) &&
+        (f.soloTarea || heredada || notaEsSoloLaTarea(nota, tarea)) &&
+        notaEsSoloLaTarea(nota, tarea)
+      );
+      items.push({
+        id: "elemento-" + (indice + 1), destino: "ficha", cama: cama,
+        paciente: nombreDe(patient), patientId: patient.id, nota: nota,
+        crearNota: !esTareaSueltaConsecutiva, tarea: tarea, hora: hora,
+        dia: String(f.dia || "").trim() || null,
+        laboratorio: String(f.labExamen || "").trim() && String(f.labResultado || "").trim()
+          ? {
+              examen: corregirTerminos(String(f.labExamen).trim()),
+              resultado: String(f.labResultado).trim(), referencia: null,
+              estado: f.labEstado === "sin" ? "pendiente" : f.labEstado,
+            }
+          : null,
+        textoOriginal: f.original, motivo: null, correccion: correccion,
+      });
+      ultimaCama = cama;
+      herenciaDisponible = true;
+    });
+
+    var notasPropuestas = items.filter(function (i) { return i.destino === "ficha" && i.crearNota; }).length;
+    var tareasPropuestas = items.filter(function (i) { return i.destino === "ficha" && i.tarea && i.hora; }).length;
+    var labsPropuestos = items.filter(function (i) { return i.destino === "ficha" && i.laboratorio; }).length;
+    var pendientesPropuestas = items.filter(function (i) { return i.destino === "pendiente"; }).length;
+    var descartadosPropuestos = items.filter(function (i) { return i.destino === "descartado"; }).length;
+    var avisoLimite = limitados > 0
+      ? " Ojo: " + limitados + " fragmento(s) no entraron en la propuesta por el límite de " + MAX_FRAGMENTOS + " por análisis; analiza el resto por partes tras confirmar esta."
+      : "";
+    var resumenBreve =
+      (motor === "local"
+        ? "Qwen no respondió a tiempo en el teléfono, así que analizó el pase la capa rápida local, al instante y sin internet. Propone quedarse con"
+        : "Qwen analizó el pase en el teléfono: propone quedarse con") +
+      " " + notasPropuestas + " nota(s) por cama, " +
+      tareasPropuestas + " tarea(s) con alarma y " + labsPropuestos + " resultado(s) de laboratorio; " +
+      pendientesPropuestas + " sin cama y " + descartadosPropuestos + " fragmento(s) no clínico(s) para descartar." +
+      (correcciones > 0 ? " Recuperó " + correcciones + " término(s) médico(s) que el dictado había copiado mal." : "") +
+      avisoLimite;
+
+    return {
+      propuesta: {
+        en: ahora(), motor: motor, resumen: resumenBreve,
+        correcciones: correcciones, limitados: limitados,
+        resueltos: { notas: 0, tareas: 0, labs: 0, pendientes: 0, descartados: 0, rechazados: 0 },
+        items: items,
+      },
+      notasPropuestas: notasPropuestas, tareasPropuestas: tareasPropuestas,
+      labsPropuestos: labsPropuestos, pendientesPropuestas: pendientesPropuestas,
+      descartadosPropuestos: descartadosPropuestos, correcciones: correcciones,
+      limitados: limitados, notasDetectadas: notasDetectadas,
+      resumenBreve: resumenBreve, motor: motor,
+    };
+  }
+
+  /* Aplica UN elemento aceptado de la propuesta (decisión nota a nota:
+     nada de aceptar o descartar todo en general). */
+  function aplicarElementoPropuesta(item) {
+    var conteo = { notas: 0, tareas: 0, labs: 0, pendientes: 0, descartados: 0 };
+    if (item.destino === "descartado") {
+      store.discarded.push({
+        id: nextId("discarded"), texto: item.textoOriginal,
+        motivo: item.motivo || "No es información clínica; no genera nota.",
+        createdAt: ahora(),
+      });
+      conteo.descartados += 1;
+      return conteo;
+    }
+    var paciente = item.patientId != null ? porId(store.patients, item.patientId) : null;
+    if (item.destino === "pendiente" || item.patientId === null || !paciente) {
+      /* Sin cama, o el paciente ya no está en el servicio (alta mientras
+         se decidía): queda pendiente de asignar, nunca se pierde. */
+      store.pendingNotes.push({
+        id: nextId("pending"),
+        texto: "«" + item.textoOriginal + "» — nota de Qwen: " + (item.nota || item.textoOriginal),
+        horaSugerida: item.hora || null, tareaSugerida: item.tarea || null,
+        dia: item.dia || null, createdAt: ahora(),
+      });
+      conteo.pendientes += 1;
+      return conteo;
+    }
+    if (item.crearNota && item.nota) {
+      var perfil = perfilActual();
+      store.notes.push({
+        id: nextId("note"), patientId: item.patientId, texto: item.nota,
+        autor: "Resumen IA — confirmado por " + perfil.nombre,
+        rol: perfil.profesion, origen: "ia", createdAt: ahora(), updatedAt: null,
+      });
+      conteo.notas += 1;
+    }
+    /* Toda tarea aceptada con hora nace CON su alarma automática y su día
+       (hoy o mañana): nunca una tarea suelta sin alarma visible. */
+    if (item.tarea && item.hora) {
+      crearTarea(item.patientId, item.tarea, item.hora, item.dia || null, true);
+      conteo.tareas += 1;
+    }
+    var lab = item.laboratorio;
+    if (lab) {
+      var yaExiste = store.labs.some(function (l) {
+        return l.patientId === item.patientId &&
+          l.examen.toLowerCase() === String(lab.examen).toLowerCase() &&
+          l.resultado.toLowerCase() === String(lab.resultado).toLowerCase();
+      });
+      if (!yaExiste) {
+        var fecha = new Date();
+        store.labs.push({
+          id: nextId("lab"), patientId: item.patientId, examen: lab.examen,
+          resultado: lab.resultado,
+          referencia: lab.referencia || "Sin referencia dictada",
+          estado: lab.estado,
+          recibidoEn: item.hora ||
+            ((fecha.getHours() < 10 ? "0" : "") + fecha.getHours() + ":" +
+             (fecha.getMinutes() < 10 ? "0" : "") + fecha.getMinutes()),
+          createdAt: ahora(), updatedAt: null,
+        });
+        conteo.labs += 1;
+      }
+    }
+    return conteo;
+  }
+
+  /* Cierre de una propuesta decidida del todo: ambos chats se reinician
+     sin mensajes anteriores, el borrador se vacía y el audio se borra. */
+  function cerrarPropuesta(resumen, resueltos) {
+    store.chat = [];
+    store.session.estado = "inactiva";
+    store.session.audioBorrado = true;
+    store.session.demoCorrida = false;
+    store.session.borrador = "";
+    store.session.propuesta = null;
+    store.session.ultimoProcesado = {
+      resumen: resumen, notas: resueltos.notas, tareas: resueltos.tareas,
+      pendientes: resueltos.pendientes, descartados: resueltos.descartados,
+      en: ahora(),
+    };
+    guardar();
+    var pl = pluginAi();
+    if (pl && pl.deleteAudio) {
+      Promise.resolve(pl.deleteAudio()).then(function () {
+        store.session.audioBorrado = true; guardar();
+      }).catch(function () {
+        store.session.audioBorrado = false; guardar();
+      });
+    }
+  }
+
+  /* ------------------------- Qwen en el teléfono ------------------------- */
+  /* Guía CORTA, la misma del servidor: analizar rápido, fragmentos en
+     orden, salida plana y pequeña. La herencia de cama la aplica esta
+     capa, nunca el modelo. */
+  function promptQwen(transcripcion) {
+    var lista = store.patients
+      .slice().sort(function (x, y) { return x.cama - y.cama; })
+      .map(function (p) { return "cama " + p.cama + ": " + nombreDe(p) + " — " + p.diagnostico; })
+      .join("\n");
+    return (
+      "Eres Qwen, la única IA de la app. Analiza RÁPIDO el pase dictado por voz en un servicio hospitalario de Cuba (puede ser una terapia o una sala abierta) y devuelve fragmentos EN EL ORDEN en que aparecen, uno por frase o idea, sin omitir nada. Es una propuesta: la enfermera aceptará o descartará antes de anotarse nada.\n" +
+      "tipo=clinico si habla de un paciente o su atención (cama, nombre, diagnóstico, síntomas, medicación, dosis, curación, sonda, catéter, venoclisis, quirófano, traslado, alta, examen, laboratorio, tarea, hora); su nota breve y fiel en tercera persona va a la ficha. Clínico sin cama ni nombre sigue clinico con cama 0, nunca descartado. tipo=descartado solo lo ajeno al hospital y a los pacientes (conversación personal, saludos, café, turnos, bromas, quejas): motivo breve y nota/tarea/hora/laboratorio vacíos. Ante la duda, clinico.\n" +
+      "cama: solo la dicha en ESE fragmento (cama 5, cama cinco) o la del paciente nombrado de la lista; si no, 0. Nunca completes la cama por contexto. original: el fragmento tal como se dijo. tarea: acción en infinitivo breve si la hay, con hora HH:MM 24 h (once y media=11:30, siete de la tarde=19:00) y dia (hoy, mañana, pasado mañana o vacío; «de la mañana» es parte de la hora, no el día). Toda tarea con hora llevará alarma automática al aceptarla. soloTarea=true solo si es únicamente una acción con día u hora, sin observación nueva. Separa SIEMPRE cada tarea: «mañana hay que extraerle sangre para el hemograma a una hora y mañana tiene salón de operaciones a otra» son dos fragmentos clínicos con su tarea, día y hora, nunca uno descartado ni a medias. Una tarea clínica a medio entender sigue clinico, jamás descartado.\n" +
+      "El dictado copia mal la terminología médica: recupérala por el contexto en la nota (a febril=afebril, antibiótico terapia=antibioticoterapia, emo grama=hemograma, uro cultivo=urocultivo, hemo globina=hemoglobina, glice mía=glicemia, diu resis=diuresis, dis nea=disnea, veno clisis=venoclisis, neumo nía=neumonía, pielone fritiz=pielonefritis) y pon en correccion «oído → correcto» (si nada, vacío). Muletillas no son fragmentos; quédate con la corrección final si se corrige hablando. Nunca cambies cifras, dosis ni horas; si un término no se entiende con seguridad o la duda cambia el significado (febril/afebril, hipo/hiper), déjalo tal como vino.\n" +
+      "Laboratorio: si hay examen con resultado o muestra tomada pendiente, labExamen bien escrito, labResultado tal como se dijo y labEstado pendiente si aún no hay resultado o nadie lo valoró (en proceso nunca es normal), normal/alterado solo si se dijo. Ordenar tomar una muestra a una hora es tarea, sin laboratorio. Sin laboratorio: labExamen y labResultado vacíos, labEstado sin.\n" +
+      "Devuelve SOLO un JSON con esta forma: {\"fragmentos\":[{\"tipo\":\"clinico\",\"cama\":5,\"nota\":\"...\",\"original\":\"...\",\"tarea\":\"\",\"hora\":\"\",\"dia\":\"\",\"soloTarea\":false,\"motivo\":\"\",\"labExamen\":\"\",\"labResultado\":\"\",\"labEstado\":\"sin\",\"correccion\":\"\"}]}\n\n" +
+      "Pacientes del servicio:\n" + lista + "\n\nTranscripción del pase:\n" + transcripcion
+    );
+  }
+
   function extraerJson(texto) {
     var t = String(texto || "").replace(/```json|```/g, "");
     var i = t.indexOf("{"), j = t.lastIndexOf("}");
     if (i < 0 || j <= i) throw new Error("Qwen no devolvió un JSON válido.");
     return JSON.parse(t.slice(i, j + 1));
   }
-  /* Analizador determinista local. SOLO se usa si el plugin nativo de Qwen
-     no está disponible (por ejemplo, en un navegador). Es un analizador por
-     reglas, no una IA, y el resumen lo dice. En la APK real Qwen está
-     incluido, así que este camino no debe activarse. */
-  var NUMEROS = { una: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10, once: 11, doce: 12, trece: 13, catorce: 14, quince: 15, dieciseis: 16, diecisiete: 17, dieciocho: 18, diecinueve: 19, veinte: 20 };
-  function normalizar(s) { return String(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, ""); }
-  function horaDeFragmento(frag) {
-    var m = frag.match(/(\d{1,2}):(\d{2})/);
-    if (m) return horaValida(m[1] + ":" + m[2]);
-    m = normalizar(frag).match(/las\s+(\w+)(?:\s+y\s+media)?(?:\s+de\s+la\s+(tarde|noche))?/);
-    if (m) { var h = NUMEROS[m[1]] || parseInt(m[1], 10); if (!h) return null; if ((m[2] === "tarde" || m[2] === "noche") && h < 12) h += 12; return horaValida(h + ":" + (frag.indexOf("media") >= 0 ? "30" : "00")); }
-    return null;
-  }
-  function procesadoPorReglas(transcripcion, camaInicial) {
-    var partes = String(transcripcion).split(/(?<=[.!?])\s+|\n+/).map(function (s) { return s.trim(); }).filter(Boolean);
-    var out = { notasAsignadas: [], notasSinAsignar: [], descartados: [], resumenBreve: "" };
-    var ultimaCama = camaInicial || null; // Regla 6 del prompt: una frase con cama y su tarea
-    // con hora van juntas; en el pase hablado la tarea suele venir en la
-    // frase siguiente ("Cama 5: ... Curación a las 11:30"), así que una
-    // frase clínica sin cama hereda la última cama mencionada. camaInicial
-    // es la última cama de la parte anterior: un pase largo dividido en
-    // partes hereda la cama entre partes igual que entre frases.
-    partes.forEach(function (frag) {
-      var n = normalizar(frag);
-      if (/turno|fin de semana|cafe|broma|chiste|queja|partido|futbol/.test(n) && !/cama|paciente|medic|dosis|examen|laboratorio|curacion|muestra|quir[oó]fano/.test(n)) {
-        /* El descartado lleva la cama/paciente que se conocía al crearlo
-           (la última cama mencionada), para que el alta del paciente pueda
-           borrar sus restos; si no se conocía ninguna, queda en null y el
-           alta no lo toca nunca. */
-        var pacD = ultimaCama ? porCama(ultimaCama) : null;
-        out.descartados.push({ texto: frag, motivo: "Conversación personal, sin relación con ningún paciente.", cama: ultimaCama, patientId: pacD ? pacD.id : null }); return;
-      }
-      var cama = null, m = n.match(/cama\s+(\d{1,3})/) || n.match(/cama\s+(\w+)/);
-      if (m) { cama = /^\d+$/.test(m[1]) ? Number(m[1]) : (NUMEROS[m[1]] || null); }
-      if (!cama) { var p = store.patients.find(function (pp) { return n.indexOf(normalizar(pp.nombre)) >= 0 || n.indexOf(normalizar(pp.primerApellido)) >= 0; }); if (p) cama = p.cama; }
-      if (cama && porCama(cama)) ultimaCama = cama;
-      if (!cama) cama = ultimaCama;
-      var hora = horaDeFragmento(frag);
-      var tarea = null;
-      var tm = frag.match(/(curaci[oó]n[^.,;]*|recog\w+[^.,;]*|toma de muestra[^.,;]*|administr\w+[^.,;]*|extracci[oó]n[^.,;]*)/i);
-      if (tm && hora) tarea = tm[1].trim();
-      var item = { cama: cama, nota: frag, tarea: tarea, hora: hora };
-      if (cama && porCama(cama)) out.notasAsignadas.push(item);
-      else out.notasSinAsignar.push({ nota: frag, textoOriginal: frag, tarea: tarea, hora: hora, cama: cama });
-    });
-    out._ultimaCama = ultimaCama; // para heredar la cama a la parte siguiente
-    out.resumenBreve = "Procesado en el teléfono (modo sin Qwen): " + out.notasAsignadas.length + " notas asignadas, " + out.notasSinAsignar.length + " pendientes y " + out.descartados.length + " descartados.";
-    return out;
-  }
-  /* Aplica el resultado de UNA parte del pase (Qwen o por reglas) y
-     devuelve los contadores, sin cerrar el procesado: el cierre (resumen
-     final, pregunta por la primera pendiente, borrador) lo hace
-     cerrarProcesado una sola vez, con los totales de TODAS las partes.
-     Cada categoría se limita a MAX_NOTAS_POR_PARTE y lo que sobra se cuenta
-     en `fuera` para avisar en el resumen, en vez de perderse en silencio.
-     Las pendientes y los descartados llevan `cama` y `patientId` cuando se
-     conocían al crearlos, para que el alta del paciente borre sus restos. */
-  function aplicarResultado(r) {
-    var notas = 0, tareas = 0, pendientes = 0, descartados = 0, fuera = 0, primerPendienteId = null, primerPendienteTexto = "";
-    (r.notasAsignadas || []).forEach(function (n, i) {
-      if (i >= MAX_NOTAS_POR_PARTE) { fuera++; return; }
-      var patient = porCama(n.cama), hora = horaValida(n.hora), tarea = (n.tarea || "").trim() || null;
-      if (!patient) {
-        var pd = { id: nextId("pending"), texto: n.nota, horaSugerida: hora, tareaSugerida: tarea, cama: (typeof n.cama === "number" ? n.cama : null), patientId: null, createdAt: ahora() };
-        store.pendingNotes.push(pd); pendientes++;
-        if (primerPendienteId === null) { primerPendienteId = pd.id; primerPendienteTexto = n.nota; }
-        return;
-      }
-      store.notes.push({ id: nextId("note"), patientId: patient.id, texto: n.nota, autor: "Resumen IA — pendiente de tu firma", rol: "enfermeria", origen: "ia", addendaOfId: null, createdAt: ahora() });
-      notas++;
-      if (tarea && hora) { store.tasks.push({ id: nextId("task"), patientId: patient.id, texto: tarea, hora: hora, alarma: true, enCalendario: false, hecha: false, createdAt: ahora() }); tareas++; }
-    });
-    (r.notasSinAsignar || []).forEach(function (n, i) {
-      if (i >= MAX_NOTAS_POR_PARTE) { fuera++; return; }
-      var hora2 = horaValida(n.hora), tarea2 = (n.tarea || "").trim() || null;
-      var cama2 = (typeof n.cama === "number" ? n.cama : null);
-      var pac2 = cama2 != null ? porCama(cama2) : null;
-      var pd2 = { id: nextId("pending"), texto: "«" + (n.textoOriginal || n.nota) + "» — nota de la IA: " + n.nota, horaSugerida: hora2, tareaSugerida: tarea2, cama: cama2, patientId: pac2 ? pac2.id : null, createdAt: ahora() };
-      store.pendingNotes.push(pd2); pendientes++;
-      if (primerPendienteId === null) { primerPendienteId = pd2.id; primerPendienteTexto = n.nota; }
-    });
-    (r.descartados || []).forEach(function (d, i) {
-      if (i >= MAX_NOTAS_POR_PARTE) { fuera++; return; }
-      var camaD = (typeof d.cama === "number" ? d.cama : null);
-      var pacD = camaD != null ? porCama(camaD) : null;
-      store.discarded.push({ id: nextId("discarded"), texto: d.texto, motivo: d.motivo, cama: camaD, patientId: pacD ? pacD.id : null, createdAt: ahora() }); descartados++;
-    });
-    guardar(store);
-    return { notas: notas, tareas: tareas, pendientes: pendientes, descartados: descartados, fuera: fuera, primerPendienteId: primerPendienteId, primerPendienteTexto: primerPendienteTexto };
-  }
-  function sumarTotales(total, c) {
-    total.notas += c.notas; total.tareas += c.tareas; total.pendientes += c.pendientes; total.descartados += c.descartados; total.fuera += c.fuera;
-    if (total.primerPendienteId === null && c.primerPendienteId !== null) { total.primerPendienteId = c.primerPendienteId; total.primerPendienteTexto = c.primerPendienteTexto; }
-  }
-  function totalVacio() { return { notas: 0, tareas: 0, pendientes: 0, descartados: 0, fuera: 0, primerPendienteId: null, primerPendienteTexto: "" }; }
-  /* Divide el pase en partes por frases, de forma que el prompt de cada
-     parte (instrucciones + lista de pacientes + texto) no supere
-     MAX_PROMPT_CHARS y que ninguna parte lleve más de MAX_NOTAS_POR_PARTE
-     frases: cada frase da como mucho una nota, así que con 20 frases la
-     parte no supera nunca el tope de 20 notas y nada se pierde por el
-     límite por parte. Una sola frase más larga que el límite queda como
-     parte propia y Qwen la rechazará: esa parte se cuenta como fallida y el
-     resumen lo dice, en vez de perder el pase entero. */
-  function dividirEnPartes(transcripcion) {
-    var frases = String(transcripcion).split(/(?<=[.!?])\s+|\n+/).map(function (s) { return s.trim(); }).filter(Boolean);
-    var base = promptQwen("").length; // instrucciones + lista de pacientes
-    var partes = [], actual = "", nFrases = 0;
-    frases.forEach(function (f) {
-      var candidato = actual ? actual + " " + f : f;
-      if (actual && (nFrases >= MAX_NOTAS_POR_PARTE || base + candidato.length > MAX_PROMPT_CHARS)) { partes.push(actual); actual = f; nFrases = 1; }
-      else { actual = candidato; nFrases++; }
-    });
-    if (actual) partes.push(actual);
-    return partes;
-  }
-  /* Cierre único del procesado, con los totales de todas las partes. El
-     resumen dice cuántas partes se procesaron, si alguna falló y si alguna
-     nota quedó fuera del límite por parte. Si alguna parte falló, el
-     borrador (texto completo) queda guardado para volver a procesarlo; si
-     todo fue bien, se limpia como antes. Solo se pregunta por la PRIMERA
-     nota pendiente de todo el pase, no una por parte. */
-  function cerrarProcesado(total, nPartes, partesOk, partesFallidas, textoOriginal, modoSinQwen) {
-    var resumen = (modoSinQwen ? "Procesado en el teléfono (modo sin Qwen): " : "") +
-      total.notas + " notas, " + total.tareas + " tareas, " + total.pendientes + " pendientes y " + total.descartados + " descartados, en " + nPartes + (nPartes === 1 ? " parte" : " partes") +
-      " (" + partesOk + (partesOk === 1 ? " correcta" : " correctas") + (partesFallidas > 0 ? ", " + partesFallidas + (partesFallidas === 1 ? " con error" : " con error") : "") + ").";
-    if (total.fuera > 0) resumen += " " + total.fuera + (total.fuera === 1 ? " nota quedó" : " notas quedaron") + " fuera del límite de " + MAX_NOTAS_POR_PARTE + " por parte y no se registraron: repásalas en otro pase más corto.";
-    if (partesFallidas > 0) resumen += " Las partes con error no se procesaron; el borrador queda guardado para que vuelvas a procesarlo.";
-    if (total.primerPendienteId !== null) {
-      store.chat.push({ id: nextId("chat"), autor: "ia", texto: "Estoy procesando el pase y sigo grabando, no he pausado nada. Me falta un dato: ¿de qué cama es esta nota? «" + total.primerPendienteTexto + "» Escríbeme la cama aquí, por ejemplo: cama 7.", pendingNoteId: total.primerPendienteId, createdAt: ahora() });
-    }
-    store.session.demoCorrida = true;
-    store.session.borrador = partesFallidas > 0 ? textoOriginal : "";
-    if (store.session.estado === "inactiva") store.session.estado = "resumen_pendiente";
-    store.session.ultimoProcesado = { resumen: resumen, notas: total.notas, tareas: total.tareas, pendientes: total.pendientes, descartados: total.descartados, fuera: total.fuera, partes: nPartes, partesProcesadas: partesOk, partesFallidas: partesFallidas, en: ahora() };
-    guardar(store);
-    return { notasCreadas: total.notas, tareasCreadas: total.tareas, pendientesCreadas: total.pendientes, descartadosCreados: total.descartados, notasFuera: total.fuera, partes: nPartes, partesProcesadas: partesOk, partesFallidas: partesFallidas, resumenBreve: resumen };
+
+  /* Sanea los fragmentos que devuelva Qwen: tipos y largos seguros, sin
+     confiar en que el modelo respete el esquema al pie de la letra. */
+  function sanearFragmentos(brutos) {
+    if (!Array.isArray(brutos)) throw new Error("Qwen no devolvió fragmentos.");
+    var fragmentos = brutos.map(function (f) {
+      f = f || {};
+      return {
+        tipo: f.tipo === "descartado" ? "descartado" : "clinico",
+        cama: Number.isInteger(Number(f.cama)) ? Number(f.cama) : 0,
+        nota: textoOpcional(f.nota, 300),
+        original: textoOpcional(f.original, 300) || textoOpcional(f.nota, 300),
+        tarea: textoOpcional(f.tarea, 120),
+        hora: textoOpcional(f.hora, 5),
+        dia: textoOpcional(f.dia, 20),
+        soloTarea: Boolean(f.soloTarea),
+        motivo: textoOpcional(f.motivo, 120),
+        labExamen: textoOpcional(f.labExamen, 80),
+        labResultado: textoOpcional(f.labResultado, 80),
+        labEstado: ["normal", "alterado", "pendiente"].indexOf(f.labEstado) >= 0 ? f.labEstado : "sin",
+        correccion: textoOpcional(f.correccion, 120),
+      };
+    }).filter(function (f) { return f.original; });
+    if (fragmentos.length === 0) throw new Error("Qwen no devolvió ningún fragmento.");
+    return fragmentos;
   }
 
-  /* ------------------------------ acciones -------------------------------- */
+  function guardarPropuestaEnSesion(resultado) {
+    store.baseCreada = true;
+    store.session.propuesta = resultado.propuesta;
+    store.session.estado = store.session.estado === "grabando" ? "grabando" : "resumen_pendiente";
+    /* Chat reiniciado al llegar una propuesta nueva: ningún mensaje de
+       pases anteriores puede quedar mezclado con esta. */
+    store.chat = [];
+    guardar();
+    return {
+      notasPropuestas: resultado.notasPropuestas,
+      tareasPropuestas: resultado.tareasPropuestas,
+      labsPropuestos: resultado.labsPropuestos,
+      correcciones: resultado.correcciones,
+      pendientesPropuestas: resultado.pendientesPropuestas,
+      descartadosPropuestos: resultado.descartadosPropuestos,
+      resumenBreve: resultado.resumenBreve,
+      limitados: resultado.limitados,
+      notasDetectadas: resultado.notasDetectadas,
+      motor: resultado.motor,
+    };
+  }
+
+  function procesarTranscripcion(args) {
+    var texto = String((args && args.transcripcion) || "").trim();
+    if (texto.length < 10) {
+      throw new Error("Todavía no se ha recogido ninguna voz: dicta el pase primero y después pulsa «Analizar».");
+    }
+    if (texto.length > 8000) texto = texto.slice(0, 8000);
+    if (propuestaGuardada()) {
+      throw new Error("Qwen ya analizó un pase y su propuesta espera tu confirmación: acéptala o descártala en el chat de Qwen y después analiza lo siguiente. Lo nuevo que dictaste sigue guardado en pantalla.");
+    }
+    if (store.patients.length === 0) {
+      throw new Error("No hay pacientes registrados en el servicio: registra primero las cabeceras.");
+    }
+    var analizarLocalAhora = function () {
+      var fragmentos = analizarLocal(texto, store.patients);
+      if (fragmentos.length === 0) {
+        throw new Error("No se pudo analizar lo dictado: no se reconoció ninguna frase. Lo dictado sigue guardado en pantalla; revísalo y pulsa «Analizar» de nuevo.");
+      }
+      return guardarPropuestaEnSesion(construirPropuesta(fragmentos, "local"));
+    };
+    var pl = pluginAi();
+    if (!pl || !pl.complete) return analizarLocalAhora();
+    var prompt = promptQwen(texto);
+    if (prompt.length > MAX_PROMPT_CHARS) {
+      /* Con muchos pacientes el prompt no cabe en el contexto de Qwen:
+         analiza la capa local al instante en vez de fallar o truncar. */
+      return analizarLocalAhora();
+    }
+    var temporizador = null;
+    var limite = new Promise(function (_, rechazar) {
+      temporizador = setTimeout(function () {
+        rechazar(new Error("Qwen tardó más de " + Math.round(QWEN_TIMEOUT_MS / 1000) + " segundos en el teléfono."));
+      }, QWEN_TIMEOUT_MS);
+    });
+    return Promise.race([
+      Promise.resolve(pl.complete({ prompt: prompt, maxTokens: QWEN_MAX_TOKENS })),
+      limite,
+    ]).then(function (res) {
+      var fragmentos = sanearFragmentos(extraerJson(res && res.text ? res.text : "").fragmentos);
+      return guardarPropuestaEnSesion(construirPropuesta(fragmentos, "qwen"));
+    }).catch(function () {
+      /* Qwen no respondió a tiempo, falló o devolvió algo ilegible:
+         analiza la capa rápida local, sin internet, y la propuesta llega
+         igual al chat. Nunca se queda «analizando» sin fin. */
+      return analizarLocalAhora();
+    }).then(function (r) {
+      if (temporizador) clearTimeout(temporizador);
+      return r;
+    }, function (err) {
+      if (temporizador) clearTimeout(temporizador);
+      throw err;
+    });
+  }
+
+  /* Sanea una propuesta que ya calculó el cliente con su capa local
+     (guardarPropuestaLocal): se guarda tal cual se está viendo en
+     pantalla, con los campos completos y seguros. */
+  function sanearPropuesta(p) {
+    if (!p || !Array.isArray(p.items)) {
+      throw new Error("La propuesta local no llegó completa: vuelve a analizar el pase.");
+    }
+    var items = p.items.slice(0, MAX_FRAGMENTOS).map(function (item, indice) {
+      item = item || {};
+      var lab = item.laboratorio;
+      return {
+        id: textoOpcional(item.id, 40) || "elemento-" + (indice + 1),
+        destino: ["ficha", "pendiente", "descartado"].indexOf(item.destino) >= 0 ? item.destino : "pendiente",
+        cama: item.cama == null ? null : Number(item.cama),
+        paciente: item.paciente == null ? null : textoOpcional(item.paciente, 120),
+        patientId: item.patientId == null ? null : Number(item.patientId),
+        nota: item.nota == null ? null : textoOpcional(item.nota, 300),
+        crearNota: Boolean(item.crearNota),
+        tarea: item.tarea == null ? null : textoOpcional(item.tarea, 120),
+        hora: item.hora == null ? null : horaValida(item.hora),
+        dia: item.dia == null ? null : textoOpcional(item.dia, 20),
+        laboratorio: lab && lab.examen && lab.resultado ? {
+          examen: textoOpcional(lab.examen, 80),
+          resultado: textoOpcional(lab.resultado, 80),
+          referencia: lab.referencia == null ? null : textoOpcional(lab.referencia, 120),
+          estado: ["normal", "alterado", "pendiente"].indexOf(lab.estado) >= 0 ? lab.estado : "pendiente",
+        } : null,
+        textoOriginal: textoOpcional(item.textoOriginal, 300),
+        motivo: item.motivo == null ? null : textoOpcional(item.motivo, 200),
+        correccion: item.correccion == null ? null : textoOpcional(item.correccion, 120),
+      };
+    });
+    var r = p.resueltos || {};
+    return {
+      en: textoOpcional(p.en, 40) || ahora(),
+      motor: p.motor === "qwen" ? "qwen" : "local",
+      resumen: textoOpcional(p.resumen, 600),
+      correcciones: Number(p.correcciones) || 0,
+      limitados: Number(p.limitados) || 0,
+      resueltos: {
+        notas: Number(r.notas) || 0, tareas: Number(r.tareas) || 0,
+        labs: Number(r.labs) || 0, pendientes: Number(r.pendientes) || 0,
+        descartados: Number(r.descartados) || 0, rechazados: Number(r.rechazados) || 0,
+      },
+      items: items,
+    };
+  }
+
+  /* ------------------------------ acciones ------------------------------- */
   var acciones = {
     getState: function () { return getState(); },
-    seedDemo: function () { return { seeded: sembrar() }; },
-    resetDemo: function () { var a = store.admin.email; store = vacio(); store.admin.email = a; sembrar(); guardar(store); return { ok: true }; },
-    addPatient: function (a) {
-      if (!a.nombre || !a.primerApellido || !a.segundoApellido || !a.diagnostico || !a.app) throw new Error("Falta la cabecera obligatoria del paciente.");
-      if (store.patients.length >= MAX_PATIENTS) throw new Error("La sala ya tiene " + MAX_PATIENTS + " pacientes activos: da de alta a alguno antes de añadir otro.");
-      if (a.cama != null && store.patients.some(function (p) { return p.cama === a.cama; })) throw new Error("La cama " + a.cama + " ya está ocupada por otro paciente.");
-      var p = { id: nextId("patient"), nombre: a.nombre.trim(), segundoNombre: (a.segundoNombre || "").trim() || null, primerApellido: a.primerApellido.trim(), segundoApellido: a.segundoApellido.trim(), cama: a.cama, diagnostico: a.diagnostico.trim(), app: a.app.trim() };
-      store.patients.push(p); guardar(store); return { id: p.id };
+
+    /* Instalación nueva EN CERO: solo crea las filas base vacías si
+       faltan; nunca siembra pacientes ficticios ni sobrescribe datos. */
+    seedDemo: function () {
+      store.baseCreada = true;
+      guardar();
+      return { seeded: false };
     },
-    addNote: function (a) {
-      var n = { id: nextId("note"), patientId: a.patientId, texto: a.texto, autor: a.autor, rol: a.rol, origen: "manual", addendaOfId: a.addendaOfId || null, createdAt: ahora() };
-      store.notes.push(n); bumpStats(1, 4); guardar(store); return { id: n.id };
-    },
-    addTask: function (a) {
-      var t = { id: nextId("task"), patientId: a.patientId, texto: a.texto, hora: a.hora, alarma: true, enCalendario: false, hecha: false, createdAt: ahora() };
-      store.tasks.push(t); guardar(store); return { id: t.id };
-    },
-    toggleTask: function (a) {
-      var t = store.tasks.find(function (x) { return x.id === a.taskId; });
-      if (!t) throw new Error("Esa tarea ya no existe.");
-      t.hecha = a.hecha; if (a.hecha) store.stats.tareasCompletadas++; guardar(store); return { ok: true };
-    },
-    sendTaskToCalendar: function (a) {
-      var t = store.tasks.find(function (x) { return x.id === a.taskId; });
-      if (!t) throw new Error("Esa tarea ya no existe.");
-      t.enCalendario = true; guardar(store);
-      // En la APK la alarma la programa el sistema (AlarmManager) desde el
-      // plugin nativo; aquí se marca en calendario y la alarma queda activa.
+
+    /* Deja la aplicación como una instalación nueva: cero pacientes, cero
+       tareas, cero notas, sin datos ficticios. */
+    resetDemo: function () {
+      store = vacio();
+      store.baseCreada = true;
+      guardar();
       return { ok: true };
     },
-    addLabResult: function (a) {
-      var l = { id: nextId("lab"), patientId: a.patientId, examen: a.examen, resultado: a.resultado, referencia: a.referencia || "—", estado: a.estado, recibidoEn: a.recibidoEn };
-      store.labs.push(l); guardar(store); return { id: l.id };
-    },
-    startListening: function () {
-      var pl = pluginAi();
-      enfocarCuadroTranscripcion();
-      if (!pl || !pl.startRecording) {
-        var msgSinPlugin = "El micrófono de Whisper no está disponible en esta aplicación. Cierra la aplicación, vuelve a abrirla y pulsa Escuchar; si sigue igual, reinstala la APK actualizada.";
-        avisarErrorEscucha(msgSinPlugin);
-        return { ok: false, error: msgSinPlugin };
+
+    registerUser: function (args) {
+      var nombre = textoObligatorio(args && args.nombre, "tu nombre", 60);
+      if (nombre.length < 2) throw new Error("Escribe tu nombre completo para registrarte en este teléfono.");
+      var profesion = args && args.profesion ? args.profesion : "enfermeria";
+      if (profesion !== "enfermeria" && profesion !== "medicina") {
+        throw new Error("Elige tu perfil: enfermero o médico. No hay perfil de laboratorio.");
       }
-      // No fingir grabación: solo se marca grabando si el plugin nativo
-      // confirma (permiso concedido y micrófono activo). El error se
-      // muestra en pantalla y en el chat, nunca se traga en silencio.
-      return pl.startRecording().then(function () {
-        store.session.estado = "grabando"; store.session.audioBorrado = false; guardar(store);
-        enfocarCuadroTranscripcion();
-        return { ok: true };
-      }).catch(function (err) {
-        store.session.estado = "inactiva"; guardar(store);
-        var msg = (err && err.message) ? err.message : String(err || "No se pudo activar el micrófono.");
-        avisarErrorEscucha(msg);
-        // No lanzar: lanzar sacaba a la enfermera de la vista Escuchar.
-        return { ok: false, error: msg };
-      });
+      if (!args || args.consentimiento !== true) {
+        throw new Error("Para registrarte, acepta primero guardar tu nombre y tus datos de uso en este teléfono.");
+      }
+      var fecha = ahora();
+      if (store.profile) {
+        store.profile.nombre = nombre;
+        store.profile.profesion = profesion;
+        store.profile.consentimiento = true;
+        store.profile.ultimaActividad = fecha;
+      } else {
+        store.profile = {
+          nombre: nombre, profesion: profesion, consentimiento: true,
+          registradoEn: fecha, ultimaActividad: fecha, diasUso: 1, acciones: 1,
+        };
+      }
+      guardar();
+      return { ok: true };
     },
-    saveTranscriptionDraft: function (a) {
-      store.session.borrador = (a.texto || "").trim() ? a.texto : ""; guardar(store); return { ok: true };
+
+    updateProfileProfesion: function (args) {
+      if (!args || (args.profesion !== "enfermeria" && args.profesion !== "medicina")) {
+        throw new Error("Elige tu perfil: enfermero o médico. No hay perfil de laboratorio.");
+      }
+      if (!store.profile) throw new Error("Primero regístrate en este teléfono para elegir tu perfil.");
+      store.profile.profesion = args.profesion;
+      store.profile.ultimaActividad = ahora();
+      guardar();
+      return { ok: true };
     },
-    runDemoPase: function () {
-      // Compatibilidad: la demo antigua ya no se usa en la UI, pero se
-      // mantiene el resultado que el prototipo generaba.
-      if (store.session.estado !== "grabando") throw new Error("Primero pulsa «Escuchar» para activar la grabación.");
-      return procesarTranscripcion({ transcripcion: "Cama 5: se mantiene la antibioticoterapia y se vigila la temperatura cada 4 horas. Curación de la herida a las 11:30. Cama 9: paciente afebril, tolera la vía oral. Toma de muestra de laboratorio, hemograma, a las 19:00. Oye, ¿y al final qué pasó con el turno del fin de semana? Comentario en tono de broma sobre el café de la sala. Hay que recoger al paciente en el salón de operaciones a las 12:00." });
-    },
-    procesarTranscripcion: function (a) { return procesarTranscripcion(a); },
-    stopListening: function () {
-      // DETENER NUNCA BORRA: el borrador queda guardado y el audio queda en
-      // el teléfono hasta que la enfermera acepte el resumen.
-      var hubo = store.session.demoCorrida || store.notes.some(function (n) { return n.origen === "ia"; }) || store.pendingNotes.length > 0;
-      store.session.estado = hubo ? "resumen_pendiente" : "inactiva"; guardar(store);
-      var pl = pluginAi();
-      if (pl && pl.stopRecording) {
-        // Al detener, el plugin transcribe el último trozo y lo escribe
-        // en el cuadro por onTranscript; si falla, se avisa, no se traga.
-        pl.stopRecording().catch(function (err) { avisarErrorEscucha((err && err.message) || "No se pudo detener la grabación correctamente."); });
+
+    touchActivity: function () {
+      if (store.profile) {
+        var fecha = new Date();
+        var mismoDia = new Date(store.profile.ultimaActividad).toDateString() === fecha.toDateString();
+        store.profile.ultimaActividad = fecha.toISOString();
+        store.profile.acciones += 1;
+        if (!mismoDia) store.profile.diasUso += 1;
+        guardar();
       }
       return { ok: true };
     },
-    acceptSummary: function () {
-      store.session.estado = "inactiva"; guardar(store);
-      store.chat.push({ id: nextId("chat"), autor: "ia", texto: "Resumen aceptado y firmado. El audio del pase se ha borrado del teléfono: solo quedan las notas de texto, que ocupan unos pocos KB.", pendingNoteId: null, createdAt: ahora() });
-      var n = store.notes.filter(function (x) { return x.origen === "ia"; }).length;
-      bumpStats(n, n * 6); guardar(store);
-      var pl = pluginAi();
-      if (pl && pl.deleteAudio) {
-        /* Antes audioBorrado se ponía a true antes de saber si el borrado
-           había funcionado. Ahora solo se marca cuando el plugin confirma
-           el borrado; si falla, queda en false y el audio sigue en el
-           teléfono (el plugin borra además todos los WAV huérfanos). */
-        pl.deleteAudio().then(function () { store.session.audioBorrado = true; guardar(store); }).catch(function () { store.session.audioBorrado = false; guardar(store); });
-      } else { store.session.audioBorrado = true; guardar(store); }
-      return { ok: true };
-    },
-    sendChatMessage: function (a) {
-      store.chat.push({ id: nextId("chat"), autor: "enfermera", texto: a.texto, pendingNoteId: null, createdAt: ahora() });
-      var asignadaA = null;
-      var primera = store.pendingNotes[0];
-      var m = String(a.texto || "").match(/cama\s*(\d{1,3})/i);
-      if (primera && m) {
-        var patient = porCama(Number(m[1]));
-        if (patient) {
-          store.notes.push({ id: nextId("note"), patientId: patient.id, texto: "Nota del pase asignada por ti: " + primera.texto, autor: "Resumen IA — asignada por la enfermera", rol: "enfermeria", origen: "ia", addendaOfId: null, createdAt: ahora() });
-          store.pendingNotes = store.pendingNotes.filter(function (x) { return x.id !== primera.id; });
-          limpiarReferenciasPendientes();
-          if (primera.tareaSugerida && primera.horaSugerida) store.tasks.push({ id: nextId("task"), patientId: patient.id, texto: primera.tareaSugerida, hora: primera.horaSugerida, alarma: true, enCalendario: false, hecha: false, createdAt: ahora() });
-          store.chat.push({ id: nextId("chat"), autor: "ia", texto: "Hecho. He asignado esa nota a la cama " + patient.cama + " (" + nombreDe(patient) + ") y he creado la tarea «" + (primera.tareaSugerida || "Recoger en el salón de operaciones") + "» a las " + (primera.horaSugerida || "12:00") + " con su alarma. Sigo escuchando; la grabación no se ha pausado.", pendingNoteId: null, createdAt: ahora() });
-          asignadaA = nombreDe(patient);
-        } else {
-          store.chat.push({ id: nextId("chat"), autor: "ia", texto: "No tengo ningún paciente registrado en la cama " + m[1] + ". Revisa el número de cama y escríbelo de nuevo, por ejemplo: cama 7.", pendingNoteId: null, createdAt: ahora() });
+
+    addPatient: function (args) {
+      var a = args || {};
+      var nombre = textoObligatorio(a.nombre, "el primer nombre", 60);
+      var primerApellido = textoObligatorio(a.primerApellido, "el primer apellido", 60);
+      var segundoApellido = textoObligatorio(a.segundoApellido, "el segundo apellido", 60);
+      var diagnostico = textoObligatorio(a.diagnostico, "el diagnóstico", 200);
+      var app = textoObligatorio(a.app, "los antecedentes patológicos personales", 300);
+      var cama = Number(a.cama);
+      if (!Number.isInteger(cama) || cama < 1 || cama > 200) {
+        throw new Error("Escribe el número de cama del paciente (entre 1 y 200).");
+      }
+      var edad = null;
+      if (a.edad !== undefined && a.edad !== null && a.edad !== "") {
+        edad = Number(a.edad);
+        if (!Number.isInteger(edad) || edad < 0 || edad > 120) {
+          throw new Error("Revisa la edad del paciente: debe ser un número de años entre 0 y 120.");
         }
       }
-      guardar(store); return { asignadaA: asignadaA };
-    },
-    assignPendingNote: function (a) {
-      var p = store.pendingNotes.find(function (x) { return x.id === a.pendingNoteId; });
-      if (!p) throw new Error("Esa nota pendiente ya no existe.");
-      store.notes.push({ id: nextId("note"), patientId: a.patientId, texto: "Nota del pase asignada por ti: " + p.texto, autor: "Resumen IA — asignada por la enfermera", rol: "enfermeria", origen: "ia", addendaOfId: null, createdAt: ahora() });
-      store.pendingNotes = store.pendingNotes.filter(function (x) { return x.id !== p.id; });
-      limpiarReferenciasPendientes();
-      if (p.tareaSugerida && p.horaSugerida) store.tasks.push({ id: nextId("task"), patientId: a.patientId, texto: p.tareaSugerida, hora: p.horaSugerida, alarma: true, enCalendario: false, hecha: false, createdAt: ahora() });
-      guardar(store); return { ok: true };
-    },
-    restoreDiscarded: function (a) {
-      var d = store.discarded.find(function (x) { return x.id === a.discardedId; });
-      if (!d) throw new Error("Ese fragmento ya no está en la lista.");
-      store.notes.push({ id: nextId("note"), patientId: a.patientId, texto: "Recuperado de descartados por la enfermera: " + d.texto, autor: "Enfermería", rol: "enfermeria", origen: "manual", addendaOfId: null, createdAt: ahora() });
-      store.discarded = store.discarded.filter(function (x) { return x.id !== d.id; });
-      guardar(store); return { ok: true };
-    },
-    deleteDiscarded: function (a) { store.discarded = store.discarded.filter(function (x) { return x.id !== a.discardedId; }); guardar(store); return { ok: true }; },
-    cleanupTasks: function (a) { store.tasks = store.tasks.filter(function (t) { return a.taskIds.indexOf(t.id) < 0; }); guardar(store); return { ok: true }; },
-    dischargePatient: function (a) {
-      var pid = a.patientId;
-      var paciente = store.patients.find(function (p) { return p.id === pid; });
-      var camaPaciente = paciente ? paciente.cama : null;
-      /* Restos huérfanos (2026-12-11): las pendientes y los descartados ya
-         llevan cama/patientId cuando se conocían al crearlos. Al dar el
-         alta se borran SOLO los vinculados a ESTE paciente: por patientId,
-         o por cama cuando la nota nombra la cama de este paciente y aún no
-         tenía patientId (p. ej. Qwen dijo «cama 15» cuando la cama estaba
-         vacía y luego se ingresó ahí a este paciente). Las notas sin cama
-         conocida no se tocan nunca: podrían ser de otro paciente. Los
-         mensajes del chat que preguntaban por una pendiente borrada se
-         borran enteros (la pregunta ya no tiene sentido sin su nota); las
-         demás referencias se limpian como antes. Las notas/tareas/labs
-         firmadas del paciente solo se borran con la confirmación de alta
-         que ya existe en la UI, como antes. */
-      function esDelPaciente(x) {
-        if (x.patientId != null) return x.patientId === pid;
-        return camaPaciente != null && x.cama != null && x.cama === camaPaciente;
+      /* Una cama, un paciente: dos fichas en la misma cama harían que el
+         ordenado del pase asignara notas al paciente equivocado. */
+      if (porCama(cama)) {
+        throw new Error("La cama " + cama + " ya tiene un paciente en el servicio. Revisa el número de cama o da primero el alta al paciente anterior.");
       }
-      var idsPendientesBorrados = store.pendingNotes.filter(esDelPaciente).map(function (x) { return x.id; });
-      var pendientesBorradas = idsPendientesBorrados.length;
-      var descartadosBorrados = store.discarded.filter(esDelPaciente).length;
-      store.pendingNotes = store.pendingNotes.filter(function (x) { return !esDelPaciente(x); });
-      store.discarded = store.discarded.filter(function (x) { return !esDelPaciente(x); });
-      var mensajesBorrados = 0;
-      store.chat = store.chat.filter(function (m) {
-        if (m.pendingNoteId != null && idsPendientesBorrados.indexOf(m.pendingNoteId) >= 0) { mensajesBorrados++; return false; }
-        return true;
-      });
-      store.notes = store.notes.filter(function (n) { return n.patientId !== pid; });
-      store.tasks = store.tasks.filter(function (t) { return t.patientId !== pid; });
-      store.labs = store.labs.filter(function (l) { return l.patientId !== pid; });
-      store.patients = store.patients.filter(function (p) { return p.id !== pid; });
-      limpiarReferenciasPendientes();
-      store.stats.altas++; guardar(store);
-      return { ok: true, pendientesEliminados: pendientesBorradas, descartadosEliminados: descartadosBorrados, mensajesChatEliminados: mensajesBorrados };
+      var paciente = {
+        id: nextId("patient"), nombre: nombre,
+        segundoNombre: textoOpcional(a.segundoNombre, 60) || null,
+        primerApellido: primerApellido, segundoApellido: segundoApellido,
+        cama: cama, edad: edad, diagnostico: diagnostico, app: app,
+        alergias: textoOpcional(a.alergias, 200) || "No refiere",
+        createdAt: ahora(),
+      };
+      store.patients.push(paciente);
+      guardar(); // guardado local inmediato, sin esperar red
+      return { id: paciente.id };
     },
-    registerUser: function (a) {
-      store.profile = { nombre: a.nombre, consentimiento: true, registradoEn: ahora(), ultimaActividad: ahora(), diasUso: 1, acciones: 0 };
-      guardar(store); return { ok: true };
-    },
-    touchActivity: function () { if (store.profile) { store.profile.ultimaActividad = ahora(); store.profile.acciones++; guardar(store); } return { ok: true }; },
-    setAdminEmail: function (a) { return setAdminEmail(a); },
-    requestAdminPin: function (a) { return requestAdminPin(a); },
-    verifyAdminPin: function (a) { return verifyAdminPin(a); },
-    expelAdminSession: function (a) { return expelAdminSession(a); },
-    unlinkAdminDevice: function (a) { return unlinkAdminDevice(a); },
-    resetAdminAccess: function () { store.admin.pin = null; store.admin.pinExpiraEn = null; store.admin.intentosFallidos = 0; store.admin.bloqueado = false; store.admin.dispositivoVinculado = false; store.admin.sesionNombre = null; store.admin.sesionDispositivo = null; store.admin.sesionDispositivoId = null; store.admin.sesionDesde = null; store.admin.verificadoNombre = null; store.admin.verificadoDispositivo = null; store.admin.verificadoDispositivoId = null; guardar(store); return { ok: true }; },
-    setSyncMode: function (a) { store.sync.modo = a.modo; guardar(store); return { ok: true }; },
-    syncPanel: function (a) {
-      // Sin servidor no hay sincronización real entre teléfonos: solo se
-      // registra la hora local. El modo (wifi/móvil/ambas) se respeta en la
-      // lógica de aviso, igual que en el prototipo.
-      var tipo = a.tipoConexion || "wifi";
-      if (store.sync.modo === "wifi" && tipo === "movil") return { ok: false, motivo: "modo_no_permite", sincronizadoEn: null };
-      if (store.sync.modo === "movil" && tipo === "wifi") return { ok: false, motivo: "modo_no_permite", sincronizadoEn: null };
-      if (tipo === "movil" && !a.avisoAceptado) return { ok: false, motivo: "falta_aviso", sincronizadoEn: null };
-      store.sync.ultimaSincronizacion = ahora(); guardar(store);
-      return { ok: true, motivo: "sincronizado", sincronizadoEn: store.sync.ultimaSincronizacion };
-    }
-  };
-  function procesarTranscripcion(a) {
-    var texto = String((a && a.transcripcion) || "").trim();
-    if (texto.length < 10) throw new Error("La transcripción está vacía: habla o escribe el pase primero.");
-    if (store.patients.length === 0) throw new Error("No hay pacientes registrados en la sala: registra primero las cabeceras.");
-    // Pase largo (2026-12-11): se divide solo en partes y se procesa parte
-    // a parte, acumulando notas/tareas de todas. La enfermera no hace nada
-    // manual. El resumen final dice cuántas partes se procesaron y si
-    // alguna nota quedó fuera o alguna parte falló.
-    var partes = dividirEnPartes(texto);
-    var pl = pluginAi();
-    if (pl && pl.complete) {
-      // Con Qwen: parte a parte, en serie. Si una parte falla (prompt
-      // demasiado largo, Qwen sin memoria...), se cuenta y se sigue con
-      // las demás; el borrador queda guardado para reintentarlo.
-      var total = totalVacio();
-      var ok = 0, fallidas = 0;
-      var cadena = Promise.resolve();
-      partes.forEach(function (parte) {
-        cadena = cadena.then(function () {
-          return pl.complete({ prompt: promptQwen(parte), maxTokens: 1200 }).then(function (res) {
-            var r = extraerJson(res && res.text ? res.text : "");
-            sumarTotales(total, aplicarResultado(r));
-            ok++;
-          }).catch(function () { fallidas++; });
-        });
-      });
-      return cadena.then(function () { return cerrarProcesado(total, partes.length, ok, fallidas, texto, false); });
-    }
-    // Sin Qwen (analizador por reglas): también parte a parte, para que el
-    // límite de 20 notas por parte no se coma un pase largo en silencio.
-    // La última cama mencionada se hereda de una parte a la siguiente,
-    // igual que entre frases dentro de una parte.
-    var totalR = totalVacio();
-    var ultimaCama = null;
-    partes.forEach(function (parte) {
-      var r = procesadoPorReglas(parte, ultimaCama);
-      ultimaCama = r._ultimaCama;
-      sumarTotales(totalR, aplicarResultado(r));
-    });
-    return cerrarProcesado(totalR, partes.length, partes.length, 0, texto, true);
-  }
 
-  /* --------------------------- admin (PIN, 4 dígitos) --------------------- */
-  function sinSesion() { return { sesionNombre: null, sesionDispositivo: null, sesionDispositivoId: null, sesionDesde: null, verificadoNombre: null, verificadoDispositivo: null, verificadoDispositivoId: null }; }
-  function requestAdminPin(quien) {
-    var a = store.admin;
-    if (a.bloqueado) { logAcceso(quien, "bloqueado", a.intentosFallidos); guardar(store); return { enviado: false, bloqueado: true, pinSimulado: null, expiraEn: null }; }
-    /* Antes no había límite de solicitudes: se podía pedir un PIN nuevo
-       sin parar (cada solicitud invalida el anterior y genera otro).
-       Ahora hay un intervalo mínimo de 30 s entre solicitudes. */
-    var ahoraMs = Date.now();
-    if (a.pinUltimaSolicitud && ahoraMs - new Date(a.pinUltimaSolicitud).getTime() < PIN_SOLICITUD_INTERVALO_MS) {
-      logAcceso(quien, "solicitud_demasiado_pronto", a.intentosFallidos); guardar(store);
-      return { enviado: false, bloqueado: false, motivo: "espera", pinSimulado: null, expiraEn: a.pinExpiraEn };
+    updatePatientEdad: function (args) {
+      var patientId = idPositivo(args && args.patientId, "Ese paciente ya no está en el servicio.");
+      var edad = Number(args && args.edad);
+      if (!Number.isInteger(edad) || edad < 0 || edad > 120) {
+        throw new Error("Revisa la edad del paciente: debe ser un número de años entre 0 y 120.");
+      }
+      var paciente = porId(store.patients, patientId);
+      if (!paciente) throw new Error("Ese paciente ya no está en el servicio.");
+      paciente.edad = edad;
+      guardar();
+      return { ok: true };
+    },
+
+    updatePatientAlergias: function (args) {
+      var patientId = idPositivo(args && args.patientId, "Ese paciente ya no está en el servicio.");
+      var paciente = porId(store.patients, patientId);
+      if (!paciente) throw new Error("Ese paciente ya no está en el servicio.");
+      /* Si se deja vacío, la casilla vuelve a «No refiere». */
+      paciente.alergias = textoOpcional(args && args.alergias, 200) || "No refiere";
+      guardar();
+      return { ok: true };
+    },
+
+    /* Alta: elimina el expediente completo del teléfono (notas, tareas y
+       laboratorio de ese paciente) tras la confirmación explícita de la
+       pantalla; solo queda la estadística anónima de la tesis. Así el
+       teléfono va reciclando el espacio. */
+    dischargePatient: function (args) {
+      var patientId = idPositivo(args && args.patientId, "Ese paciente ya no está en el servicio.");
+      store.tasks.filter(function (t) { return t.patientId === patientId; }).forEach(cancelarAlarma);
+      store.notes = store.notes.filter(function (n) { return n.patientId !== patientId; });
+      store.tasks = store.tasks.filter(function (t) { return t.patientId !== patientId; });
+      store.labs = store.labs.filter(function (l) { return l.patientId !== patientId; });
+      store.patients = store.patients.filter(function (p) { return p.id !== patientId; });
+      bumpStats({ altas: 1 });
+      guardar();
+      return { ok: true };
+    },
+
+    addNote: function (args) {
+      var patientId = idPositivo(args && args.patientId, "Ese paciente ya no está en el servicio.");
+      if (!porId(store.patients, patientId)) throw new Error("Ese paciente ya no está en el servicio.");
+      var texto = textoObligatorio(args && args.texto, "la nota", 600);
+      var perfil = perfilActual();
+      var nota = {
+        id: nextId("note"), patientId: patientId, texto: texto,
+        autor: perfil.nombre, rol: perfil.profesion, origen: "manual",
+        createdAt: ahora(), updatedAt: null,
+      };
+      store.notes.push(nota);
+      bumpStats({ notas: 1, minutos: 4 });
+      guardar();
+      return { id: nota.id };
+    },
+
+    /* Edición directa desde el perfil de su profesión (asistente personal,
+       no historia clínica: sin adendas). La nota de la otra profesión se
+       rechaza con el motivo en español. */
+    updateNote: function (args) {
+      var noteId = idPositivo(args && args.noteId, "Esa nota ya no está en la ficha.");
+      var texto = textoObligatorio(args && args.texto, "la nota", 600);
+      var nota = porId(store.notes, noteId);
+      if (!nota) throw new Error("Esa nota ya no está en la ficha.");
+      var perfil = perfilActual();
+      if (nota.rol !== perfil.profesion) {
+        throw new Error(
+          nota.rol === "medicina"
+            ? "Esa es una nota médica: se edita desde el perfil de médico."
+            : "Esa es una nota de enfermería: se edita desde el perfil de enfermero."
+        );
+      }
+      nota.texto = texto;
+      nota.updatedAt = ahora();
+      guardar();
+      return { ok: true };
+    },
+
+    addTask: function (args) {
+      var patientId = idPositivo(args && args.patientId, "Ese paciente ya no está en el servicio.");
+      if (!porId(store.patients, patientId)) throw new Error("Ese paciente ya no está en el servicio.");
+      var texto = textoObligatorio(args && args.texto, "la tarea", 200);
+      var hora = horaValida(args && args.hora);
+      if (!hora) throw new Error("Escribe la hora de la tarea en formato de 24 horas, por ejemplo 19:00.");
+      var tarea = crearTarea(
+        patientId, texto, hora,
+        textoOpcional(args && args.dia, 20) || null,
+        !args || args.alarma !== false
+      );
+      guardar();
+      return { id: tarea.id };
+    },
+
+    toggleTask: function (args) {
+      var taskId = idPositivo(args && args.taskId, "Esa tarea ya no existe.");
+      var tarea = porId(store.tasks, taskId);
+      if (!tarea) throw new Error("Esa tarea ya no existe.");
+      tarea.hecha = Boolean(args && args.hecha);
+      if (tarea.hecha) {
+        bumpStats({ tareas: 1 });
+        cancelarAlarma(tarea);
+      } else if (tarea.alarma) {
+        programarAlarma(tarea);
+      }
+      guardar();
+      return { ok: true };
+    },
+
+    /* La alarma la programa el sistema en el teléfono (notificación local
+       con allowWhileIdle); aquí la tarea queda marcada en calendario y su
+       alarma se (re)programa para que suene a su hora. */
+    sendTaskToCalendar: function (args) {
+      var taskId = idPositivo(args && args.taskId, "Esa tarea ya no existe.");
+      var tarea = porId(store.tasks, taskId);
+      if (!tarea) throw new Error("Esa tarea ya no existe.");
+      tarea.enCalendario = true;
+      tarea.alarma = true;
+      programarAlarma(tarea);
+      guardar();
+      return { ok: true };
+    },
+
+    /* Limpieza periódica: elimina solo los eventos terminados que la
+       enfermera seleccionó. Nunca borra nada por su cuenta. */
+    cleanupTasks: function (args) {
+      var ids = args && Array.isArray(args.taskIds) ? args.taskIds.slice(0, 100) : [];
+      if (ids.length === 0) throw new Error("Selecciona primero los eventos terminados que quieres eliminar.");
+      store.tasks.filter(function (t) { return ids.indexOf(t.id) >= 0; }).forEach(cancelarAlarma);
+      store.tasks = store.tasks.filter(function (t) { return ids.indexOf(t.id) < 0; });
+      guardar();
+      return { ok: true };
+    },
+
+    addLabResult: function (args) {
+      var a = args || {};
+      var patientId = idPositivo(a.patientId, "Ese paciente ya no está en el servicio.");
+      if (!porId(store.patients, patientId)) throw new Error("Ese paciente ya no está en el servicio.");
+      var estado = ["normal", "alterado", "pendiente"].indexOf(a.estado) >= 0 ? a.estado : null;
+      if (!estado) throw new Error("Elige el estado del resultado: normal, alterado o pendiente.");
+      var recibidoEn = horaValida(a.recibidoEn);
+      if (!recibidoEn) throw new Error("Escribe la hora en que se recibió el resultado, por ejemplo 07:40.");
+      var lab = {
+        id: nextId("lab"), patientId: patientId,
+        examen: textoObligatorio(a.examen, "el examen", 120),
+        resultado: textoObligatorio(a.resultado, "el resultado", 120),
+        referencia: textoObligatorio(a.referencia, "la referencia", 120),
+        estado: estado, recibidoEn: recibidoEn,
+        createdAt: ahora(), updatedAt: null,
+      };
+      store.labs.push(lab);
+      guardar();
+      return { id: lab.id };
+    },
+
+    /* El laboratorio se edita desde el perfil de enfermero o de médico
+       (no hay perfil de laboratorio). */
+    updateLabResult: function (args) {
+      var a = args || {};
+      var labId = idPositivo(a.labId, "Ese resultado de laboratorio ya no está en la ficha.");
+      var lab = porId(store.labs, labId);
+      if (!lab) throw new Error("Ese resultado de laboratorio ya no está en la ficha.");
+      var estado = ["normal", "alterado", "pendiente"].indexOf(a.estado) >= 0 ? a.estado : null;
+      if (!estado) throw new Error("Elige el estado del resultado: normal, alterado o pendiente.");
+      var recibidoEn = horaValida(a.recibidoEn);
+      if (!recibidoEn) throw new Error("Escribe la hora en que se recibió el resultado, por ejemplo 07:40.");
+      lab.examen = textoObligatorio(a.examen, "el examen", 120);
+      lab.resultado = textoObligatorio(a.resultado, "el resultado", 120);
+      lab.referencia = textoObligatorio(a.referencia, "la referencia", 120);
+      lab.estado = estado;
+      lab.recibidoEn = recibidoEn;
+      lab.updatedAt = ahora();
+      guardar();
+      return { ok: true };
+    },
+  };
+
+  /* --------------------- escucha y propuesta del pase -------------------- */
+  /* La grabación la enciende la enfermera desde la pantalla Escuchar: el
+     SpeechRecognition falso de este shim llama a AiEngine.startRecording()
+     y esta acción solo marca la sesión. Si nadie está dictando por esa vía
+     (por ejemplo, otra pantalla antigua), se pide la grabación al plugin
+     igualmente, sin fingir que graba si el plugin la rechaza. */
+  acciones.startListening = function () {
+    if (propuestaGuardada()) return { ok: true };
+    store.baseCreada = true;
+    store.session.estado = "grabando";
+    store.session.audioBorrado = false;
+    guardar();
+    var pl = pluginAi();
+    if (pl && pl.startRecording && !reconocimientoActivo) {
+      Promise.resolve(pl.startRecording()).catch(function (err) {
+        store.session.estado = "inactiva";
+        guardar();
+        mostrarDiagnostico(null, (err && err.message) || "No se pudo activar el micrófono.");
+      });
+    }
+    return { ok: true };
+  };
+
+  /* Detener NUNCA borra: el borrador queda guardado y, si hay propuesta
+     esperando, la sesión queda en «resumen_pendiente». El micrófono lo
+     detiene el stop() del reconocimiento falso; solo si nadie dicta por
+     esa vía se pide la parada al plugin desde aquí. */
+  acciones.stopListening = function () {
+    store.baseCreada = true;
+    store.session.estado = propuestaGuardada() ? "resumen_pendiente" : "inactiva";
+    guardar();
+    var pl = pluginAi();
+    if (pl && pl.stopRecording && !reconocimientoActivo) {
+      Promise.resolve(pl.stopRecording()).catch(function (err) {
+        mostrarDiagnostico(null, (err && err.message) || "No se pudo detener la grabación correctamente.");
+      });
+    }
+    return { ok: true };
+  };
+
+  acciones.saveTranscriptionDraft = function (args) {
+    var texto = String((args && args.texto) || "").slice(0, 8000);
+    store.baseCreada = true;
+    store.session.borrador = texto.trim() ? texto : "";
+    guardar();
+    return { ok: true };
+  };
+
+  acciones.procesarTranscripcion = function (args) { return procesarTranscripcion(args); };
+
+  /* Propuesta ya calculada por la capa local del cliente: se guarda en la
+     sesión para decidirla nota a nota igual que una de Qwen. Si el shim
+     hubiera terminado tarde el mismo pase, esta la sustituye: es la que la
+     enfermera ya está viendo y decidiendo en pantalla. */
+  acciones.guardarPropuestaLocal = function (args) {
+    var propuesta = sanearPropuesta(args && args.propuesta);
+    store.baseCreada = true;
+    store.session.propuesta = propuesta;
+    store.session.estado = store.session.estado === "grabando" ? "grabando" : "resumen_pendiente";
+    store.chat = [];
+    guardar();
+    return { guardada: true, motivo: "guardada" };
+  };
+
+  /* Decisión NOTA A NOTA: aceptar anota solo ese elemento (nota, tarea con
+     alarma, laboratorio, pendiente o descartado); descartar no anota nada
+     de él. En cada decisión el chat queda reiniciado; al decidir la
+     última, también el panel del pase y se borra el audio. */
+  acciones.confirmarElementoPropuesta = function (args) {
+    var elementoId = textoObligatorio(args && args.elementoId, "la nota de la propuesta", 40);
+    var decision = args && args.decision;
+    if (decision !== "aceptar" && decision !== "descartar") {
+      throw new Error("Elige si aceptas o descartas esa nota.");
+    }
+    var propuesta = propuestaGuardada();
+    if (!propuesta) {
+      throw new Error("No hay ninguna propuesta esperando tu decisión: dicta el pase y analízalo primero.");
+    }
+    var item = propuesta.items.find(function (i) { return i.id === elementoId; });
+    if (!item) {
+      throw new Error("Esa nota ya se decidió o ya no está en la propuesta. Revisa las que quedan.");
+    }
+    var conteo = decision === "aceptar"
+      ? aplicarElementoPropuesta(item)
+      : { notas: 0, tareas: 0, labs: 0, pendientes: 0, descartados: 0 };
+    if (conteo.notas > 0) bumpStats({ notas: conteo.notas, minutos: conteo.notas * 6 });
+    var resueltos = {
+      notas: propuesta.resueltos.notas + conteo.notas,
+      tareas: propuesta.resueltos.tareas + conteo.tareas,
+      labs: propuesta.resueltos.labs + conteo.labs,
+      pendientes: propuesta.resueltos.pendientes + conteo.pendientes,
+      descartados: propuesta.resueltos.descartados + conteo.descartados,
+      rechazados: propuesta.resueltos.rechazados + (decision === "descartar" ? 1 : 0),
+    };
+    var restantesItems = propuesta.items.filter(function (i) { return i.id !== elementoId; });
+    store.chat = []; // en CADA decisión el chat queda reiniciado
+    var queSeHizo =
+      decision === "descartar"
+        ? "Descartaste esa nota: no se anotó nada de ella."
+        : conteo.tareas > 0
+          ? "Aceptaste esa tarea: quedó creada con su alarma automática" +
+            (item.dia ? " para " + item.dia : "") +
+            (item.hora ? " a las " + item.hora : "") +
+            " en la ficha de su paciente."
+          : conteo.notas > 0
+            ? "Aceptaste esa nota: quedó anotada en la ficha de su paciente."
+            : conteo.labs > 0
+              ? "Aceptaste ese laboratorio: quedó en el módulo de laboratorio de su paciente."
+              : conteo.pendientes > 0
+                ? "Aceptaste esa nota sin cama: quedó en Pendientes de asignar, sin perderse."
+                : "Confirmaste ese descarte: quedó en Descartados para tu revisión.";
+    if (restantesItems.length > 0) {
+      propuesta.items = restantesItems;
+      propuesta.resueltos = resueltos;
+      store.session.propuesta = propuesta;
+      store.session.estado = store.session.estado === "grabando" ? "grabando" : "resumen_pendiente";
+      guardar();
+      return {
+        decision: decision, restantes: restantesItems.length,
+        resumen: queSeHizo + " Quedan " + restantesItems.length +
+          " por decidir, una a una. El chat quedó reiniciado, sin mensajes anteriores.",
+      };
+    }
+    var resumen =
+      queSeHizo + " Ya decidiste toda la propuesta, nota a nota: " +
+      resueltos.notas + " nota(s) en las fichas, " +
+      resueltos.tareas + " tarea(s) con alarma, " +
+      resueltos.labs + " de laboratorio, " +
+      resueltos.pendientes + " sin cama en Pendientes, " +
+      resueltos.descartados + " en Descartados y " +
+      resueltos.rechazados + " rechazada(s) por ti. " +
+      "El chat de Qwen y el panel del pase se reiniciaron, sin mensajes anteriores, y el audio se borró.";
+    cerrarPropuesta(resumen, resueltos);
+    return { decision: decision, restantes: 0, resumen: resumen };
+  };
+
+  /* Confirmación completa (compatibilidad con el contrato del servidor):
+     aceptar anota toda la propuesta; descartar no anota nada. En ambos
+     casos ambos chats se reinician y el audio se borra. */
+  acciones.confirmarPropuesta = function (args) {
+    var decision = args && args.decision;
+    if (decision !== "aceptar" && decision !== "descartar") {
+      throw new Error("Elige si aceptas o descartas la propuesta.");
+    }
+    var propuesta = propuestaGuardada();
+    if (!propuesta) {
+      throw new Error("No hay ninguna propuesta de Qwen esperando confirmación: dicta el pase y pulsa «Analizar con Qwen» primero.");
+    }
+    var total = { notas: 0, tareas: 0, labs: 0, pendientes: 0, descartados: 0 };
+    if (decision === "aceptar") {
+      propuesta.items.forEach(function (item) {
+        var c = aplicarElementoPropuesta(item);
+        total.notas += c.notas; total.tareas += c.tareas; total.labs += c.labs;
+        total.pendientes += c.pendientes; total.descartados += c.descartados;
+      });
+      if (total.notas > 0) bumpStats({ notas: total.notas, minutos: total.notas * 6 });
+    }
+    var resumen = decision === "aceptar"
+      ? "Confirmaste la propuesta y Qwen ya lo anotó: " + total.notas + " nota(s) en las fichas, " +
+        total.tareas + " tarea(s) con alarma, " + total.labs + " resultado(s) de laboratorio, " +
+        total.pendientes + " sin cama en Pendientes de asignar y " + total.descartados +
+        " fragmento(s) en Descartados. El chat de Qwen y el panel del pase se reiniciaron, sin mensajes anteriores, y el audio se borró."
+      : "Descartaste la propuesta de Qwen: no se anotó nada en ninguna ficha. " +
+        "El chat de Qwen y el panel del pase se reiniciaron, sin mensajes anteriores, y el audio se borró.";
+    cerrarPropuesta(resumen, total);
+    return {
+      decision: decision, notasCreadas: total.notas, tareasCreadas: total.tareas,
+      labsCreados: total.labs, pendientesCreadas: total.pendientes,
+      descartadosCreados: total.descartados, resumen: resumen,
+    };
+  };
+
+  acciones.acceptSummary = function () {
+    if (!propuestaGuardada()) {
+      store.chat = [];
+      store.session.estado = "inactiva";
+      store.session.audioBorrado = true;
+      store.session.propuesta = null;
+      guardar();
+      var pl = pluginAi();
+      if (pl && pl.deleteAudio) Promise.resolve(pl.deleteAudio()).catch(function () {});
+      return { ok: true };
+    }
+    throw new Error("Hay una propuesta de Qwen esperando: acéptala o descártala en el chat de Qwen para que se anote y se reinicien los chats.");
+  };
+
+  /* La demostración del pase simulado no existe en la aplicación
+     instalada: nada de notas ficticias en un servicio real. */
+  acciones.runDemoPase = function () {
+    throw new Error("La demostración no está disponible en la aplicación instalada: dicta el pase real con «Dictar por voz el pase».");
+  };
+
+  /* --------------------------- chat y pendientes ------------------------- */
+  acciones.sendChatMessage = function (args) {
+    var texto = textoObligatorio(args && args.texto, "el mensaje", 400);
+    store.chat.push({
+      id: nextId("chat"), autor: "enfermera", texto: texto,
+      pendingNoteId: null, createdAt: ahora(),
+    });
+    var asignadaA = null;
+    var primera = store.pendingNotes.slice().sort(function (x, y) { return x.id - y.id; })[0];
+    var match = texto.match(/cama\s*(\d{1,3})/i);
+    if (primera && match) {
+      var cama = Number(match[1]);
+      var patient = porCama(cama);
+      if (patient) {
+        var perfil = perfilActual();
+        var nombreCompleto = nombreDe(patient);
+        store.notes.push({
+          id: nextId("note"), patientId: patient.id,
+          texto: "Nota del pase asignada por ti: " + primera.texto,
+          autor: "Resumen IA — asignada por " + perfil.nombre,
+          rol: perfil.profesion, origen: "ia", createdAt: ahora(), updatedAt: null,
+        });
+        store.pendingNotes = store.pendingNotes.filter(function (x) { return x.id !== primera.id; });
+        limpiarReferenciasPendientes();
+        if (primera.tareaSugerida && primera.horaSugerida) {
+          crearTarea(patient.id, primera.tareaSugerida, primera.horaSugerida, primera.dia || null, true);
+        }
+        store.chat.push({
+          id: nextId("chat"), autor: "ia",
+          texto: primera.tareaSugerida && primera.horaSugerida
+            ? "Hecho. He asignado esa nota a la cama " + cama + " (" + nombreCompleto + ") y he creado la tarea «" + primera.tareaSugerida + "» a las " + primera.horaSugerida + " con su alarma para avisarte."
+            : "Hecho. He asignado esa nota a la cama " + cama + " (" + nombreCompleto + ").",
+          pendingNoteId: null, createdAt: ahora(),
+        });
+        asignadaA = nombreCompleto;
+      } else {
+        store.chat.push({
+          id: nextId("chat"), autor: "ia",
+          texto: "No tengo ningún paciente registrado en la cama " + cama + ". Revisa el número de cama y escríbelo de nuevo, por ejemplo: cama 7.",
+          pendingNoteId: null, createdAt: ahora(),
+        });
+      }
+    }
+    guardar();
+    return { asignadaA: asignadaA };
+  };
+
+  acciones.assignPendingNote = function (args) {
+    var pendingNoteId = idPositivo(args && args.pendingNoteId, "Esa nota pendiente ya no existe.");
+    var patientId = idPositivo(args && args.patientId, "Ese paciente ya no está en el servicio.");
+    var pending = porId(store.pendingNotes, pendingNoteId);
+    if (!pending) throw new Error("Esa nota pendiente ya no existe.");
+    if (!porId(store.patients, patientId)) throw new Error("Ese paciente ya no está en el servicio.");
+    var perfil = perfilActual();
+    store.notes.push({
+      id: nextId("note"), patientId: patientId,
+      texto: "Nota del pase asignada por ti: " + pending.texto,
+      autor: "Resumen IA — asignada por " + perfil.nombre,
+      rol: perfil.profesion, origen: "ia", createdAt: ahora(), updatedAt: null,
+    });
+    store.pendingNotes = store.pendingNotes.filter(function (x) { return x.id !== pending.id; });
+    limpiarReferenciasPendientes();
+    if (pending.tareaSugerida && pending.horaSugerida) {
+      crearTarea(patientId, pending.tareaSugerida, pending.horaSugerida, pending.dia || null, true);
+    }
+    guardar();
+    return { ok: true };
+  };
+
+  acciones.restoreDiscarded = function (args) {
+    var discardedId = idPositivo(args && args.discardedId, "Ese fragmento ya no está en la lista.");
+    var patientId = idPositivo(args && args.patientId, "Ese paciente ya no está en el servicio.");
+    var item = porId(store.discarded, discardedId);
+    if (!item) throw new Error("Ese fragmento ya no está en la lista.");
+    if (!porId(store.patients, patientId)) throw new Error("Ese paciente ya no está en el servicio.");
+    var perfil = perfilActual();
+    store.notes.push({
+      id: nextId("note"), patientId: patientId,
+      texto: "Recuperado de descartados: " + item.texto,
+      autor: perfil.nombre, rol: perfil.profesion, origen: "manual",
+      createdAt: ahora(), updatedAt: null,
+    });
+    store.discarded = store.discarded.filter(function (x) { return x.id !== item.id; });
+    guardar();
+    return { ok: true };
+  };
+
+  acciones.deleteDiscarded = function (args) {
+    var discardedId = idPositivo(args && args.discardedId, "Ese fragmento ya no está en la lista.");
+    store.discarded = store.discarded.filter(function (x) { return x.id !== discardedId; });
+    guardar();
+    return { ok: true };
+  };
+
+  /* ------------------- administrador (PIN simulado) ---------------------- */
+  /* Sin servidor de correo el PIN se genera en el propio teléfono y se
+     devuelve como pinSimulado para mostrarlo en pantalla, igual que en la
+     vista previa. No se envía ningún correo y no se finge un envío que no
+     existe. Caduca a los 5 minutos; tres fallos bloquean el acceso. */
+  acciones.requestAdminPin = function (args) {
+    var quien = quienDe(args);
+    var adm = store.admin;
+    if (adm.bloqueado) {
+      logAcceso(quien, "bloqueado", adm.intentosFallidos);
+      guardar();
+      return { enviado: false, bloqueado: true, pinSimulado: null, expiraEn: null };
+    }
+    /* Si ya hay un PIN vigente generado hace menos de 60 s, no se genera
+       otro (el anterior no se invalida) ni se registra una fila nueva: se
+       devuelve el mismo PIN con su misma caducidad. */
+    if (adm.pin && adm.pinExpiraEn) {
+      var expiraMs = new Date(adm.pinExpiraEn).getTime();
+      var generadoEn = expiraMs - 5 * 60 * 1000;
+      if (expiraMs > Date.now() && Date.now() - generadoEn < 60 * 1000) {
+        return { enviado: true, bloqueado: false, pinSimulado: adm.pin, expiraEn: adm.pinExpiraEn };
+      }
     }
     var pin = String(Math.floor(1000 + Math.random() * 9000));
-    a.pin = pin; a.pinExpiraEn = new Date(Date.now() + 5 * 60 * 1000).toISOString();
-    a.pinUltimaSolicitud = new Date(ahoraMs).toISOString(); a.pinSolicitudes = (a.pinSolicitudes || 0) + 1;
-    logAcceso(quien, "solicitud", a.intentosFallidos); guardar(store);
-    // SIN SERVIDOR DE CORREO: el PIN se muestra en pantalla (SIMULACIÓN).
-    // El envío real por correo a franksofia2000@gmail.com exige un servidor;
-    // está pendiente y documentado en README.md. No se finge el envío.
-    return { enviado: true, bloqueado: false, pinSimulado: pin, expiraEn: a.pinExpiraEn };
-  }
-  function verifyAdminPin(a) {
-    var adm = store.admin, quien = a;
-    if (adm.bloqueado) { logAcceso(quien, "bloqueado", adm.intentosFallidos); guardar(store); return { ok: false, bloqueado: true, intentosRestantes: 0, motivo: "bloqueado", sesionNombre: adm.sesionNombre, sesionDispositivo: adm.sesionDispositivo, sesionDispositivoId: adm.sesionDispositivoId, sesionDesde: adm.sesionDesde, verificadoNombre: adm.verificadoNombre, verificadoDispositivo: adm.verificadoDispositivo, verificadoDispositivoId: adm.verificadoDispositivoId }; }
-    if (!adm.pin || !adm.pinExpiraEn || new Date(adm.pinExpiraEn).getTime() < Date.now()) { logAcceso(quien, "fallido", adm.intentosFallidos); guardar(store); return { ok: false, bloqueado: false, intentosRestantes: Math.max(0, 3 - adm.intentosFallidos), motivo: "caducado", sesionNombre: adm.sesionNombre, sesionDispositivo: adm.sesionDispositivo, sesionDispositivoId: adm.sesionDispositivoId, sesionDesde: adm.sesionDesde, verificadoNombre: adm.verificadoNombre, verificadoDispositivo: adm.verificadoDispositivo, verificadoDispositivoId: adm.verificadoDispositivoId }; }
-    if (String(a.pin) !== adm.pin) {
-      adm.intentosFallidos++;
-      if (adm.intentosFallidos >= 3) adm.bloqueado = true;
-      logAcceso(quien, adm.bloqueado ? "bloqueado" : "fallido", adm.intentosFallidos); guardar(store);
-      return { ok: false, bloqueado: adm.bloqueado, intentosRestantes: Math.max(0, 3 - adm.intentosFallidos), motivo: adm.bloqueado ? "bloqueado" : "incorrecto", sesionNombre: adm.sesionNombre, sesionDispositivo: adm.sesionDispositivo, sesionDispositivoId: adm.sesionDispositivoId, sesionDesde: adm.sesionDesde, verificadoNombre: adm.verificadoNombre, verificadoDispositivo: adm.verificadoDispositivo, verificadoDispositivoId: adm.verificadoDispositivoId };
-    }
-    adm.pin = null; adm.pinExpiraEn = null; adm.intentosFallidos = 0; adm.ultimoAcceso = ahora();
-    var miId = dispositivoId();
-    if (!adm.sesionDispositivoId) {
-      adm.sesionNombre = quien.nombre || "Sin registrar"; adm.sesionDispositivo = quien.dispositivo || "Este teléfono"; adm.sesionDispositivoId = miId; adm.sesionDesde = ahora(); adm.dispositivoVinculado = true;
-    } else if (adm.sesionDispositivoId !== miId) {
-      adm.verificadoNombre = quien.nombre || "Sin registrar"; adm.verificadoDispositivo = quien.dispositivo || "Otro teléfono"; adm.verificadoDispositivoId = miId;
-    }
-    logAcceso(quien, "correcto", 0); guardar(store);
-    return { ok: true, bloqueado: false, intentosRestantes: 3, motivo: "correcto", sesionNombre: adm.sesionNombre, sesionDispositivo: adm.sesionDispositivo, sesionDispositivoId: adm.sesionDispositivoId, sesionDesde: adm.sesionDesde, verificadoNombre: adm.verificadoNombre, verificadoDispositivo: adm.verificadoDispositivo, verificadoDispositivoId: adm.verificadoDispositivoId };
-  }
-  function setAdminEmail(a) {
+    adm.pin = pin;
+    adm.pinExpiraEn = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+    logAcceso(quien, "solicitud", adm.intentosFallidos);
+    guardar();
+    return { enviado: true, bloqueado: false, pinSimulado: pin, expiraEn: adm.pinExpiraEn };
+  };
+
+  /* Comprueba el PIN vigente contando los fallos. Devuelve null si es
+     correcto, o el motivo del fallo («bloqueado», «sin_pin», «caducado»,
+     «incorrecto») ya registrado en el historial de accesos. */
+  function comprobarPin(quien, pinIntroducido) {
     var adm = store.admin;
-    if (adm.bloqueado) return { ok: false, bloqueado: true, intentosRestantes: 0, motivo: "bloqueado" };
-    if (!adm.pin || new Date(adm.pinExpiraEn || 0).getTime() < Date.now()) return { ok: false, bloqueado: false, intentosRestantes: Math.max(0, 3 - adm.intentosFallidos), motivo: "sin_pin" };
-    if (String(a.pin) !== adm.pin) {
-      adm.intentosFallidos++; if (adm.intentosFallidos >= 3) adm.bloqueado = true; guardar(store);
-      return { ok: false, bloqueado: adm.bloqueado, intentosRestantes: Math.max(0, 3 - adm.intentosFallidos), motivo: "incorrecto" };
+    if (adm.bloqueado) {
+      logAcceso(quien, "bloqueado", adm.intentosFallidos);
+      guardar();
+      return "bloqueado";
     }
-    adm.email = a.email; adm.pin = null; adm.pinExpiraEn = null; adm.intentosFallidos = 0; guardar(store);
-    return { ok: true, bloqueado: false, intentosRestantes: 3, motivo: "cambiado" };
-  }
-  function expelAdminSession(quien) {
-    var adm = store.admin, miId = dispositivoId();
-    if (!adm.sesionDispositivoId) return { ok: false, motivo: "sin_sesion" };
-    if (adm.sesionDispositivoId === miId) return { ok: false, motivo: "es_tu_sesion" };
-    if (adm.verificadoDispositivoId !== miId) return { ok: false, motivo: "sin_verificacion" };
-    adm.sesionNombre = adm.verificadoNombre; adm.sesionDispositivo = adm.verificadoDispositivo; adm.sesionDispositivoId = adm.verificadoDispositivoId; adm.sesionDesde = ahora();
-    adm.verificadoNombre = null; adm.verificadoDispositivo = null; adm.verificadoDispositivoId = null;
-    logAcceso(quien, "expulsion", 0); guardar(store); return { ok: true, motivo: "expulsada" };
-  }
-  function unlinkAdminDevice(quien) {
-    var adm = store.admin, miId = dispositivoId();
-    if (!adm.sesionDispositivoId) return { ok: false, motivo: "sin_sesion" };
-    if (adm.sesionDispositivoId !== miId) return { ok: false, motivo: "sin_permiso" };
-    adm.sesionNombre = null; adm.sesionDispositivo = null; adm.sesionDispositivoId = null; adm.sesionDesde = null; adm.dispositivoVinculado = false;
-    guardar(store); return { ok: true, motivo: "cerrada" };
+    if (!adm.pin || !adm.pinExpiraEn) {
+      logAcceso(quien, "fallido", adm.intentosFallidos);
+      guardar();
+      return "sin_pin";
+    }
+    if (new Date(adm.pinExpiraEn).getTime() < Date.now()) {
+      adm.pin = null;
+      adm.pinExpiraEn = null;
+      logAcceso(quien, "fallido", adm.intentosFallidos);
+      guardar();
+      return "caducado";
+    }
+    if (!/^\d{4}$/.test(String(pinIntroducido || "")) || String(pinIntroducido) !== adm.pin) {
+      /* Un intento fallido jamás toca la sesión abierta en otro
+         dispositivo: solo suma el fallo y, al tercero, bloquea. */
+      adm.intentosFallidos += 1;
+      adm.bloqueado = adm.intentosFallidos >= 3;
+      if (adm.bloqueado) { adm.pin = null; adm.pinExpiraEn = null; }
+      logAcceso(quien, adm.bloqueado ? "bloqueado" : "fallido", adm.intentosFallidos);
+      guardar();
+      return "incorrecto";
+    }
+    return null;
   }
 
-  /* ------------------------- interceptor de fetch ------------------------- */
-  var fetchOriginal = window.fetch.bind(window);
+  acciones.verifyAdminPin = function (args) {
+    var quien = quienDe(args);
+    var adm = store.admin;
+    var fallo = comprobarPin(quien, args && args.pin);
+    if (fallo) {
+      return {
+        ok: false, bloqueado: Boolean(adm.bloqueado),
+        intentosRestantes: Math.max(0, 3 - adm.intentosFallidos),
+        motivo: fallo, sesionDeOtro: false, puedeExpulsar: false,
+      };
+    }
+    var fecha = ahora();
+    var sesionEsDeOtro =
+      adm.dispositivoVinculado && adm.sesionDispositivoId !== null &&
+      adm.sesionDispositivoId !== quien.dispositivoId;
+    if (sesionEsDeOtro) {
+      /* PIN correcto, pero la sesión del otro dispositivo NO se cierra ni
+         se sustituye automáticamente: este queda solo como verificado,
+         a la espera de que pulse «Expulsar administrador». */
+      adm.pin = null;
+      adm.pinExpiraEn = null;
+      adm.intentosFallidos = 0;
+      adm.verificadoNombre = quien.nombre;
+      adm.verificadoDispositivo = quien.dispositivo;
+      adm.verificadoDispositivoId = quien.dispositivoId;
+      logAcceso(quien, "correcto", 0);
+      guardar();
+      return {
+        ok: true, bloqueado: false, intentosRestantes: 3, motivo: "correcto",
+        sesionDeOtro: true, puedeExpulsar: true,
+      };
+    }
+    adm.pin = null;
+    adm.pinExpiraEn = null;
+    adm.intentosFallidos = 0;
+    adm.dispositivoVinculado = true;
+    adm.ultimoAcceso = fecha;
+    var mismaSesion = adm.sesionDispositivoId === quien.dispositivoId && adm.sesionDesde;
+    adm.sesionNombre = quien.nombre;
+    adm.sesionDispositivo = quien.dispositivo;
+    adm.sesionDispositivoId = quien.dispositivoId;
+    adm.sesionDesde = mismaSesion ? adm.sesionDesde : fecha;
+    adm.verificadoNombre = null;
+    adm.verificadoDispositivo = null;
+    adm.verificadoDispositivoId = null;
+    logAcceso(quien, "correcto", 0);
+    guardar();
+    return {
+      ok: true, bloqueado: false, intentosRestantes: 3, motivo: "correcto",
+      sesionDeOtro: false, puedeExpulsar: false,
+    };
+  };
+
+  /* Cambia el correo del administrador solo tras introducir el PIN
+     vigente del registro anterior. */
+  acciones.setAdminEmail = function (args) {
+    var quien = quienDe(args);
+    var adm = store.admin;
+    var email = textoOpcional(args && args.email, 120);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new Error("Escribe un correo válido para el administrador.");
+    }
+    var fallo = comprobarPin(quien, args && args.pin);
+    if (fallo) {
+      return {
+        ok: false, bloqueado: Boolean(adm.bloqueado),
+        intentosRestantes: Math.max(0, 3 - adm.intentosFallidos), motivo: fallo,
+      };
+    }
+    adm.email = email;
+    adm.pin = null;
+    adm.pinExpiraEn = null;
+    adm.intentosFallidos = 0;
+    logAcceso(quien, "correcto", 0);
+    guardar();
+    return { ok: true, bloqueado: false, intentosRestantes: 3, motivo: "cambiado" };
+  };
+
+  acciones.expelAdminSession = function (args) {
+    var quien = quienDe(args);
+    var adm = store.admin;
+    if (!adm.dispositivoVinculado || !adm.sesionDispositivoId) {
+      return { ok: false, motivo: "sin_sesion" };
+    }
+    if (adm.sesionDispositivoId === quien.dispositivoId) {
+      return { ok: false, motivo: "es_tu_sesion" };
+    }
+    if (adm.verificadoDispositivoId !== quien.dispositivoId) {
+      /* Sin PIN verificado en este dispositivo no se puede cerrar la
+         sesión de nadie: el intento queda registrado y la sesión del
+         administrador sigue abierta, intacta. */
+      logAcceso(quien, "fallido", adm.intentosFallidos);
+      guardar();
+      return { ok: false, motivo: "sin_verificacion" };
+    }
+    var fecha = ahora();
+    adm.sesionNombre = quien.nombre;
+    adm.sesionDispositivo = quien.dispositivo;
+    adm.sesionDispositivoId = quien.dispositivoId;
+    adm.sesionDesde = fecha;
+    adm.ultimoAcceso = fecha;
+    adm.verificadoNombre = null;
+    adm.verificadoDispositivo = null;
+    adm.verificadoDispositivoId = null;
+    logAcceso(quien, "expulsion", 0);
+    guardar();
+    return { ok: true, motivo: "expulsada" };
+  };
+
+  acciones.unlinkAdminDevice = function (args) {
+    var quien = quienDe(args);
+    var adm = store.admin;
+    if (!adm.dispositivoVinculado) return { ok: false, motivo: "sin_sesion" };
+    var esDueno = adm.sesionDispositivoId === null ||
+      adm.sesionDispositivoId === quien.dispositivoId;
+    if (!esDueno) {
+      logAcceso(quien, "fallido", adm.intentosFallidos);
+      guardar();
+      return { ok: false, motivo: "sin_permiso" };
+    }
+    adm.dispositivoVinculado = false;
+    adm.pin = null;
+    adm.pinExpiraEn = null;
+    adm.sesionNombre = null;
+    adm.sesionDispositivo = null;
+    adm.sesionDispositivoId = null;
+    adm.sesionDesde = null;
+    adm.verificadoNombre = null;
+    adm.verificadoDispositivo = null;
+    adm.verificadoDispositivoId = null;
+    logAcceso(quien, "expulsion", adm.intentosFallidos);
+    guardar();
+    return { ok: true, motivo: "cerrada" };
+  };
+
+  acciones.resetAdminAccess = function () {
+    var adm = store.admin;
+    adm.bloqueado = false;
+    adm.intentosFallidos = 0;
+    adm.pin = null;
+    adm.pinExpiraEn = null;
+    adm.dispositivoVinculado = false;
+    adm.sesionNombre = null;
+    adm.sesionDispositivo = null;
+    adm.sesionDispositivoId = null;
+    adm.sesionDesde = null;
+    adm.verificadoNombre = null;
+    adm.verificadoDispositivo = null;
+    adm.verificadoDispositivoId = null;
+    guardar();
+    return { ok: true };
+  };
+
+  acciones.setSyncMode = function (args) {
+    if (!args || ["wifi", "movil", "ambas"].indexOf(args.modo) < 0) {
+      throw new Error("Elige cómo sincronizar: solo por WiFi, solo por datos móviles o por ambas.");
+    }
+    store.sync.modo = args.modo;
+    guardar();
+    return { ok: true };
+  };
+
+  /* Sin servidor no hay sincronización real entre teléfonos: se respeta el
+     modo elegido y el aviso previo de datos móviles, y se registra la hora
+     local. Nunca se consume un dato móvil sin el Aceptar del administrador. */
+  acciones.syncPanel = function (args) {
+    var via = args && args.via;
+    if (via !== "wifi" && via !== "movil") {
+      throw new Error("Indica si la sincronización es por WiFi o por datos móviles.");
+    }
+    var modo = store.sync.modo || "ambas";
+    var permite = modo === "ambas" ||
+      (modo === "wifi" && via === "wifi") ||
+      (modo === "movil" && via === "movil");
+    if (!permite) return { ok: false, motivo: "modo_no_permite", sincronizadoEn: null };
+    if (via === "movil" && !(args && args.aceptaDatosMoviles)) {
+      return { ok: false, motivo: "falta_aviso", sincronizadoEn: null };
+    }
+    store.sync.ultimaSincronizacion = ahora();
+    guardar();
+    return { ok: true, motivo: "sincronizado", sincronizadoEn: store.sync.ultimaSincronizacion };
+  };
+
+  /* ------------------------- interceptor de fetch ------------------------ */
+  function respuestaJson(cuerpo, estado) {
+    var texto = JSON.stringify(cuerpo);
+    if (typeof Response !== "undefined") {
+      return new Response(texto, {
+        status: estado || 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    /* Respaldo mínimo para entornos sin Response (pruebas en Node). */
+    return {
+      status: estado || 200, ok: (estado || 200) < 400,
+      headers: { get: function () { return "application/json"; } },
+      json: function () { return Promise.resolve(JSON.parse(texto)); },
+      text: function () { return Promise.resolve(texto); },
+    };
+  }
+
+  var fetchOriginal = typeof window.fetch === "function" ? window.fetch.bind(window) : null;
   window.fetch = function (input, init) {
     var url = typeof input === "string" ? input : (input && input.url) || "";
-    if (String(url).indexOf("/actions") < 0 && String(url) !== "./actions" && !/actions$/.test(String(url))) {
-      return fetchOriginal(input, init);
+    var metodo = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
+    var esAcciones = /(^|\/)actions(\?|$)/.test(String(url)) || String(url) === "./actions";
+    if (!esAcciones || metodo !== "POST") {
+      if (fetchOriginal) return fetchOriginal(input, init);
+      return Promise.reject(new Error("Sin conexión: esta aplicación trabaja sin internet, en el propio teléfono."));
     }
     var body = {};
-    try { body = JSON.parse((init && init.body) || "{}"); } catch (e) {}
+    try { body = JSON.parse((init && init.body) || "{}"); } catch (e) { body = {}; }
     var fn = acciones[body.action];
-    if (!fn) return Promise.resolve(new Response(JSON.stringify({ error: "Acción desconocida: " + body.action }), { status: 404, headers: { "content-type": "application/json" } }));
+    if (!fn) {
+      return Promise.resolve(respuestaJson(
+        { error: "Acción desconocida en la aplicación instalada: " + body.action }, 404
+      ));
+    }
     try {
-      var r = fn(body.args || {});
-      return Promise.resolve(r).then(function (data) {
-        return new Response(JSON.stringify({ data: data }), { status: 200, headers: { "content-type": "application/json" } });
+      return Promise.resolve(fn(body.args || {})).then(function (data) {
+        return respuestaJson({ data: data }, 200);
       }).catch(function (err) {
-        return new Response(JSON.stringify({ error: err && err.message ? err.message : String(err) }), { status: 200, headers: { "content-type": "application/json" } });
+        return respuestaJson(
+          { error: err && err.message ? err.message : String(err) }, 200
+        );
       });
     } catch (err) {
-      return Promise.resolve(new Response(JSON.stringify({ error: err && err.message ? err.message : String(err) }), { status: 200, headers: { "content-type": "application/json" } }));
+      return Promise.resolve(respuestaJson(
+        { error: err && err.message ? err.message : String(err) }, 200
+      ));
     }
   };
 
-
-  /* ------------- diagnóstico visible de Escuchar --------------------- */
+  /* ------------------- diagnóstico visible de Escuchar ------------------- */
   var diagEstado = { texto: "Diagnóstico: comprobando modelos…", error: "" };
+  function cuadroTranscripcion() {
+    try {
+      if (typeof document === "undefined") return null;
+      var ta = document.getElementById("transcripcion-pase");
+      if (ta) return ta;
+      var areas = document.querySelectorAll("textarea");
+      for (var i = 0; i < areas.length; i++) if (areas[i].offsetParent !== null) return areas[i];
+      return areas[0] || null;
+    } catch (e) { return null; }
+  }
   function mostrarDiagnostico(texto, error) {
     if (texto) diagEstado.texto = texto;
     if (error !== undefined && error !== null) diagEstado.error = String(error || "");
     try {
+      if (typeof document === "undefined") return;
       var ta = cuadroTranscripcion();
       if (!ta || !ta.parentNode) return;
       var el = document.getElementById("diagnostico-escuchar");
@@ -736,7 +2075,8 @@
         el.setAttribute("style", "margin:8px 0;padding:10px 12px;border:2px solid #b58900;border-radius:10px;background:#fff8e1;color:#333;font-size:14px;line-height:1.45;white-space:pre-wrap;word-break:break-word;");
         ta.parentNode.insertBefore(el, ta);
       }
-      el.textContent = diagEstado.texto + (diagEstado.error ? "\nÚltimo error: " + diagEstado.error : "\nÚltimo error: ninguno");
+      el.textContent = diagEstado.texto +
+        (diagEstado.error ? "\nÚltimo error: " + diagEstado.error : "\nÚltimo error: ninguno");
     } catch (e) {}
   }
   function refrescarDiagnostico() {
@@ -745,14 +2085,19 @@
       mostrarDiagnostico("Diagnóstico: plugin nativo no disponible en esta vista.");
       return;
     }
-    pl.modelStatus().then(function (st) {
+    Promise.resolve(pl.modelStatus()).then(function (st) {
+      st = st || {};
       var mb = function (b) { return Math.round((b || 0) / 1000000); };
       var lineas = "Diagnóstico: Whisper " + (st.whisper ? "listo (" + mb(st.whisperBytes) + " MB)" : "NO listo (" + mb(st.whisperBytes) + " MB)") +
         " · Qwen " + (st.qwen ? "listo" : "no listo") +
         " · Librería nativa " + (st.libreriaNativa ? "cargada" : "NO cargada") +
         " · Espacio libre " + mb(st.libreBytes) + " MB";
-      if (st.instalando) lineas += "\nPreparando modelos, espera: " + (st.estadoModelos || "") + (st.progreso >= 0 ? " (" + st.progreso + " %)" : "");
-      else if (st.estadoModelos) lineas += "\n" + st.estadoModelos;
+      if (st.instalando) {
+        lineas += "\nPreparando modelos, espera: " + (st.estadoModelos || "") +
+          (st.progreso >= 0 ? " (" + st.progreso + " %)" : "");
+      } else if (st.estadoModelos) {
+        lineas += "\n" + st.estadoModelos;
+      }
       lineas += "\nMicrófono: " + (st.grabando ? "grabando" : "parado") +
         " · " + (st.segundos || 0) + " s · nivel " + (st.nivel || 0) + " %" +
         " · trozos transcritos: " + (st.trozos || 0);
@@ -760,52 +2105,264 @@
     }).catch(function () {});
   }
   try {
-    setInterval(function () { if (cuadroTranscripcion()) refrescarDiagnostico(); }, 2000);
-    new MutationObserver(function () { if (cuadroTranscripcion() && !document.getElementById("diagnostico-escuchar")) refrescarDiagnostico(); })
-      .observe(document.documentElement, { childList: true, subtree: true });
+    if (typeof document !== "undefined" && typeof MutationObserver !== "undefined") {
+      setInterval(function () {
+        if (!document.hidden && cuadroTranscripcion()) refrescarDiagnostico();
+      }, 5000);
+      new MutationObserver(function () {
+        if (cuadroTranscripcion() && !document.getElementById("diagnostico-escuchar")) {
+          refrescarDiagnostico();
+        }
+      }).observe(document.documentElement, { childList: true, subtree: true });
+    }
   } catch (e) {}
 
-  /* ------------- transcripción en directo (Whisper -> cuadro) ------------- */
-  // El plugin nativo emite "transcript" con el texto que Whisper va
-  // reconociendo. Este puente lo escribe en el cuadro de Escuchar con un
-  // evento de entrada real, para que React lo guarde como borrador y el
-  // botón "Procesar con la IA lo escuchado" se active (en web quedaba en
-  // 0 caracteres y por eso estaba gris e inactivo).
-  window.EnfermeriaAI = window.EnfermeriaAI || {};
-  window.EnfermeriaAI.onTranscript = function (texto) {
-    var ta = cuadroTranscripcion();
-    if (!ta) return false;
-    var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
-    setter.call(ta, (ta.value ? ta.value + " " : "") + texto);
-    ta.dispatchEvent(new Event("input", { bubbles: true }));
-    ta.dispatchEvent(new Event("change", { bubbles: true }));
-    return true;
+  /* ============ SpeechRecognition falso respaldado por Whisper =========== */
+  /* La pantalla Escuchar crea el reconocimiento con continuous=true e
+     interimResults=true y espera onresult con frases finales, onerror con
+     códigos conocidos («not-allowed», «audio-capture», «no-speech»,
+     «aborted»…) y onend al cerrar. Este constructor cumple ese contrato
+     con el plugin nativo: Whisper Base transcribe en el teléfono, sin
+     internet, en trozos; cada trozo es una frase final. Nunca se pausa
+     solo ni se corta por una pausa larga: solo stop()/abort() de la
+     enfermera lo detienen. */
+  var reconocimientoActivo = null;
+  var ultimoTrozo = { texto: "", en: 0, canal: "" };
+
+  function codigoErrorVoz(mensaje) {
+    var m = sinAcentos(mensaje);
+    if (/permiso|denegado|not-allowed|permission/.test(m)) return "not-allowed";
+    if (/no se ha encontrado microfono|sin microfono|audio-capture/.test(m)) return "audio-capture";
+    return "unknown";
+  }
+
+  function ReconocimientoWhisper() {
+    this.lang = "es-ES";
+    this.continuous = true;
+    this.interimResults = true;
+    this.maxAlternatives = 1;
+    this.onresult = null;
+    this.onerror = null;
+    this.onend = null;
+    this.onstart = null;
+    this._activo = false;
+    this._deteniendo = false;
+    this._abortado = false;
+    this._resultados = [];
+  }
+
+  ReconocimientoWhisper.prototype._emitirFinal = function (texto) {
+    var limpio = String(texto || "").trim();
+    if (!limpio || !this._activo || this._abortado) return;
+    var resultado = [{ transcript: limpio, confidence: 1 }];
+    resultado.isFinal = true;
+    this._resultados.push(resultado);
+    if (typeof this.onresult === "function") {
+      try {
+        this.onresult({
+          resultIndex: this._resultados.length - 1,
+          results: this._resultados.slice(),
+        });
+      } catch (e) {}
+    }
   };
-  window.EnfermeriaAI.onError = function (msg) { avisarErrorEscucha(String(msg || "Error de grabación.")); refrescarDiagnostico(); return true; };
-  window.EnfermeriaAI.onDiag = function (diag) { refrescarDiagnostico(); return true; };
-  // Texto de la vista previa web corregido en la APK: aquí Whisper
-  // transcribe automáticamente en el cuadro, sin dictado del teclado.
-  function corregirTextoVistaPrevia() {
+
+  ReconocimientoWhisper.prototype._terminar = function () {
+    var estabaActivo = this._activo;
+    this._activo = false;
+    this._deteniendo = false;
+    if (reconocimientoActivo === this) reconocimientoActivo = null;
+    if (estabaActivo && typeof this.onend === "function") {
+      try { this.onend(); } catch (e) {}
+    }
+  };
+
+  ReconocimientoWhisper.prototype.start = function () {
+    if (this._activo) {
+      var err = new Error("El micrófono ya está encendido.");
+      err.name = "InvalidStateError";
+      throw err;
+    }
+    var pl = pluginAi();
+    if (!pl || !pl.startRecording) {
+      var sinPlugin = new Error("El micrófono de Whisper no está disponible en esta aplicación. Cierra la aplicación, vuelve a abrirla y pulsa «Dictar por voz el pase»; si sigue igual, reinstala la APK actualizada.");
+      sinPlugin.name = "InvalidStateError";
+      throw sinPlugin;
+    }
+    var self = this;
+    this._activo = true;
+    this._deteniendo = false;
+    this._abortado = false;
+    this._resultados = [];
+    reconocimientoActivo = this;
+    /* startRecording pide el permiso de micrófono si falta y solo resuelve
+       cuando el micrófono está grabando de verdad: no se finge grabación. */
+    Promise.resolve(pl.startRecording()).then(function () {
+      if (!self._activo) return;
+      mostrarDiagnostico(null, "");
+      refrescarDiagnostico();
+      if (typeof self.onstart === "function") {
+        try { self.onstart(); } catch (e) {}
+      }
+    }).catch(function (err) {
+      var mensaje = (err && err.message) || String(err || "No se pudo activar el micrófono.");
+      mostrarDiagnostico(null, mensaje);
+      var codigo = codigoErrorVoz(mensaje);
+      self._activo = false;
+      if (reconocimientoActivo === self) reconocimientoActivo = null;
+      if (typeof self.onerror === "function") {
+        try { self.onerror({ error: codigo, message: mensaje }); } catch (e) {}
+      }
+      if (typeof self.onend === "function") {
+        try { self.onend(); } catch (e) {}
+      }
+    });
+  };
+
+  /* stop(): la enfermera termina de dictar. El plugin transcribe el último
+     trozo antes de resolver; se espera además una pequeña gracia para que
+     ese trozo final llegue por onTranscript y entre como onresult ANTES
+     de onend, porque al llegar onend la pantalla ordena el pase con lo
+     dictado. Nada se borra: el audio queda hasta confirmar la propuesta. */
+  ReconocimientoWhisper.prototype.stop = function () {
+    if (!this._activo || this._deteniendo) return;
+    this._deteniendo = true;
+    var self = this;
+    var pl = pluginAi();
+    var parada = pl && pl.stopRecording
+      ? Promise.resolve(pl.stopRecording())
+      : Promise.resolve();
+    parada.catch(function (err) {
+      mostrarDiagnostico(null, (err && err.message) || "No se pudo detener la grabación correctamente.");
+    }).then(function () {
+      return new Promise(function (resolver) { setTimeout(resolver, 400); });
+    }).then(function () {
+      self._terminar();
+    });
+  };
+
+  /* abort(): la pantalla se cierra o la enfermera cancela. Se detiene el
+     micrófono sin emitir más frases; lo ya dictado queda como borrador. */
+  ReconocimientoWhisper.prototype.abort = function () {
+    if (!this._activo) return;
+    this._abortado = true;
+    this._deteniendo = true;
+    var self = this;
+    var pl = pluginAi();
+    var parada = pl && pl.stopRecording
+      ? Promise.resolve(pl.stopRecording())
+      : Promise.resolve();
+    parada.catch(function () {}).then(function () {
+      if (typeof self.onerror === "function") {
+        try { self.onerror({ error: "aborted", message: "Dictado cancelado." }); } catch (e) {}
+      }
+      self._terminar();
+    });
+  };
+
+  /* Instala el reconocimiento falso SOLO si el plugin nativo está presente.
+     En un navegador de prueba, sin plugin, el SpeechRecognition real queda
+     intacto. Devuelve true si quedó instalado. */
+  var reconocimientoInstalado = false;
+  function instalarReconocimientoNativo() {
+    if (reconocimientoInstalado) return true;
+    var pl = pluginAi();
+    if (!pl || !pl.startRecording || !pl.stopRecording) return false;
+    window.SpeechRecognition = ReconocimientoWhisper;
+    window.webkitSpeechRecognition = ReconocimientoWhisper;
+    reconocimientoInstalado = true;
+    /* El plugin también emite el evento «transcript» por el puente de
+       Capacitor, además de llamar a EnfermeriaAI.onTranscript: se escucha
+       por si alguna versión deja de usar la llamada directa, deduplicando
+       el mismo trozo cuando llega por los dos canales. */
     try {
-      var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-      var n;
-      while ((n = walker.nextNode())) {
-        if (n.nodeValue && n.nodeValue.indexOf("vista previa") >= 0 && n.nodeValue.indexOf("micrófono de tu teclado") >= 0) {
-          n.nodeValue = "Whisper Base está transcribiendo tu voz dentro del teléfono, sin internet, y el texto aparece solo en el cuadro de abajo. No tienes que tocar el cuadro ni usar el micrófono del teclado. Al procesar, la IA ordena por cama y paciente; si le falta una cama, sonará un tono corto tipo WhatsApp y te preguntará por el chat de texto, sin pausar nada.";
-        }
+      if (typeof pl.addListener === "function") {
+        pl.addListener("transcript", function (evento) {
+          recibirTrozo(evento && evento.text, "evento");
+        });
       }
     } catch (e) {}
+    return true;
   }
-  try {
-    new MutationObserver(corregirTextoVistaPrevia).observe(document.documentElement, { childList: true, subtree: true });
-  } catch (e) {}
+
+  /* Recibe un trozo transcrito por Whisper. Si la enfermera está dictando,
+     entra como frase final del reconocimiento (la pantalla lo añade sola
+     a la transcripción y lo guarda como borrador). Si no hay dictado
+     activo (trozo tardío tras detener), se escribe en el cuadro de
+     Escuchar como hacía la versión anterior, para que nada se pierda. */
+  function recibirTrozo(texto, canal) {
+    var limpio = String(texto || "").trim();
+    if (!limpio) return false;
+    var ahoraMs = Date.now();
+    if (
+      limpio === ultimoTrozo.texto && canal !== ultimoTrozo.canal &&
+      ahoraMs - ultimoTrozo.en < 2000
+    ) {
+      return true; // el mismo trozo por los dos canales: una sola vez
+    }
+    ultimoTrozo = { texto: limpio, en: ahoraMs, canal: canal || "" };
+    if (reconocimientoActivo && reconocimientoActivo._activo && !reconocimientoActivo._abortado) {
+      reconocimientoActivo._emitirFinal(limpio);
+      refrescarDiagnostico();
+      return true;
+    }
+    try {
+      var ta = cuadroTranscripcion();
+      if (!ta) return false;
+      var descriptor = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value");
+      var setter = descriptor && descriptor.set;
+      var nuevo = (ta.value ? ta.value.replace(/\s+$/, "") + " " : "") + limpio;
+      if (setter) setter.call(ta, nuevo); else ta.value = nuevo;
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+      ta.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /* Puente que llama el plugin nativo (evalJs) con cada trozo de Whisper,
+     con los errores de grabación y con el diagnóstico de nivel/segundos. */
+  window.EnfermeriaAI = window.EnfermeriaAI || {};
+  window.EnfermeriaAI.onTranscript = function (texto) {
+    return recibirTrozo(texto, "directo");
+  };
+  window.EnfermeriaAI.onError = function (msg) {
+    /* Un error de transcripción durante el pase NO pausa ni detiene la
+       grabación: se muestra en el diagnóstico y se sigue escuchando.
+       Solo la enfermera detiene el dictado. */
+    mostrarDiagnostico(null, String(msg || "Error de grabación."));
+    refrescarDiagnostico();
+    return true;
+  };
+  window.EnfermeriaAI.onDiag = function () {
+    refrescarDiagnostico();
+    return true;
+  };
+  window.EnfermeriaAI.instalarReconocimientoNativo = instalarReconocimientoNativo;
   window.EnfermeriaAI.estadoModelos = function () {
     var pl = pluginAi();
     if (pl && pl.modelStatus) return pl.modelStatus();
     return Promise.resolve({ whisper: false, qwen: false, modo: "sin plugin nativo" });
   };
-  // Si la app se abre en la APK, siembra los datos ficticios en la primera
-  // apertura, igual que el prototipo. (La UI también llama a seedDemo.)
-  try { if (!store.seeded) sembrar(); } catch (e) {}
-  console.log("[EnfermeriaIA-APK] capa offline activa: acciones locales, sin servidor.");
+  /* Acceso de solo lectura para diagnóstico y pruebas. */
+  window.EnfermeriaAI.accionesOffline = Object.keys(acciones);
+
+  /* El puente de Capacitor suele estar listo antes de cargar la página,
+     pero si el plugin tardara unos instantes se reintenta un rato; si
+     nunca aparece (navegador de prueba), no se toca nada. */
+  if (!instalarReconocimientoNativo()) {
+    var intentosInstalacion = 0;
+    var temporizadorInstalacion = setInterval(function () {
+      intentosInstalacion += 1;
+      if (instalarReconocimientoNativo() || intentosInstalacion >= 20) {
+        clearInterval(temporizadorInstalacion);
+      }
+    }, 500);
+  }
+
+  try {
+    console.log("[EnfermeriaIA-APK] capa offline activa: acciones locales, sin servidor" +
+      (reconocimientoInstalado ? ", dictado con Whisper en el teléfono." : "."));
+  } catch (e) {}
 })();

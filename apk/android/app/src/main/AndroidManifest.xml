@@ -54,6 +54,21 @@
             android:name=".RecordingService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+        <!-- Alarma local de tareas (2026-12-15): AlarmaReceiver muestra la
+             notificación cuando llega la hora; BootReceiver reprograma las
+             alarmas tras reiniciar el teléfono. Sin estos dos receptores
+             los permisos SCHEDULE_EXACT_ALARM / RECEIVE_BOOT_COMPLETED de
+             arriba no servían para nada. -->
+        <receiver
+            android:name=".AlarmaReceiver"
+            android:exported="false" />
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

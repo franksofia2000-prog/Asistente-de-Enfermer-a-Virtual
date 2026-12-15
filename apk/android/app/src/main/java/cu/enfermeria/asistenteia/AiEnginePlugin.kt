@@ -260,6 +260,53 @@ class AiEnginePlugin : Plugin() {
         call.resolve(ret)
     }
 
+    /**
+     * Alarma local real de una tarea con fecha/hora (2026-12-15).
+     * El shim la llama al aceptar una tarea con hora (y al crearla a mano):
+     *   AiEngine.scheduleAlarm({ id, titulo, texto, epochMillis })
+     * titulo: p. ej. "Cama 7 — María González Pérez"; texto: la tarea.
+     * epochMillis: fecha+hora en milisegundos (Date.getTime() en la web).
+     * Suena con la app cerrada y tras reiniciar el teléfono (AlarmaTareas).
+     * Devuelve { programada, exacta, aviso }: si Android no permite alarmas
+     * exactas, exacta=false y el aviso explica cómo activarlas; la alarma
+     * queda programada igualmente, nunca se finge precisión.
+     */
+    @PluginMethod
+    fun scheduleAlarm(call: PluginCall) {
+        val id = call.getString("id") ?: run { call.reject("Falta el id de la tarea."); return }
+        val titulo = call.getString("titulo") ?: "Tarea de enfermería"
+        val texto = call.getString("texto") ?: ""
+        val epochMillis = (call.getDouble("epochMillis") ?: run {
+            call.reject("Falta la fecha y hora de la alarma."); return
+        }).toLong()
+        if (epochMillis <= System.currentTimeMillis()) {
+            call.reject("Esa fecha y hora ya pasaron: no se programó ninguna alarma.")
+            return
+        }
+        // POST_NOTIFICATIONS en tiempo de ejecución: sin él la alarma se
+        // programa pero Android no muestra la notificación al sonar. El
+        // permiso ya se pide junto al micrófono en startRecording; aquí no
+        // se bloquea la programación por él, solo se avisa en la respuesta.
+        val r = AlarmaTareas.programar(context, id, titulo, texto, epochMillis)
+        val ret = JSObject()
+        ret.put("programada", true)
+        ret.put("exacta", r.exacta)
+        var aviso = r.aviso
+        if (getPermissionState("notificaciones") != PermissionState.GRANTED) {
+            aviso = (aviso + " Concede el permiso de notificaciones a la aplicación para ver el aviso cuando suene.").trim()
+        }
+        ret.put("aviso", aviso)
+        call.resolve(ret)
+    }
+
+    /** Cancela la alarma de una tarea (completada, borrada o con hora nueva). */
+    @PluginMethod
+    fun cancelAlarm(call: PluginCall) {
+        val id = call.getString("id") ?: run { call.reject("Falta el id de la tarea."); return }
+        AlarmaTareas.cancelar(context, id)
+        call.resolve(JSObject().put("cancelada", true))
+    }
+
     /** Tono corto tipo WhatsApp cuando Qwen pregunta algo durante el pase. */
     @PluginMethod
     fun playShortTone(call: PluginCall) {

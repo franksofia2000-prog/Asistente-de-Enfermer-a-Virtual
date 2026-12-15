@@ -52,7 +52,7 @@ class AudioRecorder(
         )
         if (minBuf <= 0) throw IllegalStateException("Micrófono no disponible (código $minBuf).")
         var rec: AudioRecord? = null
-        for (fuente in intArrayOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)) {
+        for (fuente in intArrayOf(MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.CAMCORDER)) {
             try {
                 val r = AudioRecord(fuente, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT, minBuf * 8)
@@ -113,7 +113,7 @@ class AudioRecorder(
                         val ahora = System.currentTimeMillis()
                         if (ahora - ultimoDiag >= 2000) {
                             ultimoDiag = ahora
-                            nivelPorcentaje = (pico * 100 / 32768).coerceIn(0, 100)
+                            nivelPorcentaje = (kotlin.math.sqrt(pico.toDouble() / 32768.0) * 100).toInt().coerceIn(0, 100)
                             pico = 0
                             diag()
                         }
@@ -147,7 +147,7 @@ class AudioRecorder(
                 error("Whisper no pudo cargar su modelo dentro del teléfono. Cierra otras aplicaciones, vuelve a abrir esta y pulsa Escuchar de nuevo.")
                 return
             }
-            val text = NativeAi.transcribeChunkSeguro(samples)
+            val text = NativeAi.transcribeChunkSeguro(normalizarGanancia(samples))
             if (text.startsWith("\u0001ERROR:")) {
                 error(text.removePrefix("\u0001ERROR:"))
                 return
@@ -159,6 +159,20 @@ class AudioRecorder(
             diag()
         } catch (t: Throwable) {
             error(t.message ?: "Whisper no pudo transcribir el audio.")
+        }
+    }
+
+    /** Ganancia automática: en el ZTE de Jordanys la voz normal llegaba
+     * casi a cero y solo gritando transcribía. Se amplifica el trozo hasta
+     * un pico objetivo, con tope x12 y sin saturar, antes de Whisper. */
+    private fun normalizarGanancia(samples: ShortArray): ShortArray {
+        var pico = 1
+        for (v in samples) { val a = abs(v.toInt()); if (a > pico) pico = a }
+        if (pico >= 12000) return samples
+        val ganancia = minOf(12.0, 16000.0 / pico)
+        if (ganancia <= 1.05) return samples
+        return ShortArray(samples.size) { i ->
+            (samples[i] * ganancia).toInt().coerceIn(-32767, 32767).toShort()
         }
     }
 
