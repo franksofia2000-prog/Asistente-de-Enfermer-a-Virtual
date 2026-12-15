@@ -19,6 +19,19 @@ android {
         // Android actuales son arm64. Añadir armeabi-v7a duplicaría el
         // tamaño de las librerías nativas sin necesidad.
         ndk { abiFilters "arm64-v8a" }
+        // CAUSA RAÍZ apk-7/apk-8 (2026-12-15): assembleDebug pasaba
+        // CMAKE_BUILD_TYPE=Debug y Whisper/Qwen se compilaban sin
+        // optimización (-O0): un trozo de 10 s tardaba más de 60 s en
+        // el teléfono y nunca aparecía texto. El nativo va SIEMPRE en
+        // Release aunque la APK se firme como debug para instalarla.
+        // OJO: `arguments` va en defaultConfig.externalNativeBuild;
+        // en android.externalNativeBuild.cmake no existe y Gradle
+        // falla al configurar (runs 9 y 10, 2026-12-15).
+        externalNativeBuild {
+            cmake {
+                arguments "-DCMAKE_BUILD_TYPE=Release"
+            }
+        }
         aaptOptions {
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
             // Los modelos no se comprimen dentro del APK para que
@@ -36,12 +49,6 @@ android {
         cmake {
             path "../../native-ai/CMakeLists.txt"
             version "3.22.1"
-            // CAUSA RAÍZ apk-7/apk-8 (2026-12-15): assembleDebug pasaba
-            // CMAKE_BUILD_TYPE=Debug y Whisper/Qwen se compilaban sin
-            // optimización (-O0): un trozo de 10 s tardaba más de 60 s en
-            // el teléfono y nunca aparecía texto. El nativo va SIEMPRE en
-            // Release aunque la APK se firme como debug para instalarla.
-            arguments "-DCMAKE_BUILD_TYPE=Release"
         }
     }
     compileOptions {
