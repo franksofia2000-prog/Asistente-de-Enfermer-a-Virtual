@@ -171,12 +171,12 @@ Java_cu_enfermeria_asistenteia_NativeAi_complete(JNIEnv* env, jclass, jstring mo
         if (g_model) { llama_model_free(g_model); g_model = nullptr; }
         llama_model_params mparams = llama_model_default_params();
         g_model = llama_model_load_from_file(model.c_str(), mparams);
-        if (!g_model) return std_to_jstring(env, "");
+        if (!g_model) return std_to_jstring(env, "\x01ERROR:Qwen no pudo cargar su modelo.");
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx = 4096;
         cparams.n_threads = 4;
         g_ctx = llama_init_from_model(g_model, cparams);
-        if (!g_ctx) return std_to_jstring(env, "");
+        if (!g_ctx) return std_to_jstring(env, "\x01ERROR:Qwen no pudo crear su contexto.");
         g_qwen_path = model;
     }
     const llama_vocab* vocab = llama_model_get_vocab(g_model);
@@ -198,8 +198,9 @@ Java_cu_enfermeria_asistenteia_NativeAi_complete(JNIEnv* env, jclass, jstring mo
     // por longitud, esto es la segunda barrera).
     if (n_tokens >= 4096) return std_to_jstring(env, "");
     tokens.resize(n_tokens);
+    llama_kv_cache_clear(g_ctx); // sin esto la 2ª llamada reusa la caché de la 1ª
     llama_batch batch = llama_batch_get_one(tokens.data(), n_tokens);
-    if (llama_decode(g_ctx, batch) != 0) return std_to_jstring(env, "");
+    if (llama_decode(g_ctx, batch) != 0) return std_to_jstring(env, "\x01ERROR:Qwen no pudo procesar el texto.");
     llama_sampler* sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
     llama_sampler_chain_add(sampler, llama_sampler_init_temp(0.2f));
     llama_sampler_chain_add(sampler, llama_sampler_init_dist(0));

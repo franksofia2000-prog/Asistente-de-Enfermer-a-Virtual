@@ -2100,7 +2100,11 @@
       }
       lineas += "\nMicrófono: " + (st.grabando ? "grabando" : "parado") +
         " · " + (st.segundos || 0) + " s · nivel " + (st.nivel || 0) + " %" +
-        " · trozos transcritos: " + (st.trozos || 0);
+        " · trozos transcritos: " + (st.trozos || 0) +
+        " · en cola: " + (st.encolados || 0) +
+        " · último trozo: " + (st.ultimoTrozoMs || 0) + " ms" +
+        " · fuente: " + (st.fuenteAudio || "—") + " · pico: " + (st.picoMaximo || 0) +
+        " · nativo: " + (st.nativoRelease ? "Release" : "?");
       mostrarDiagnostico(lineas, st.ultimoError || diagEstado.error);
     }).catch(function () {});
   }
@@ -2197,7 +2201,18 @@
     reconocimientoActivo = this;
     /* startRecording pide el permiso de micrófono si falta y solo resuelve
        cuando el micrófono está grabando de verdad: no se finge grabación. */
+    var confirmado = false;
+    var vigilante = setTimeout(function () {
+      if (confirmado || !self._activo) return;
+      var mensaje = "El micrófono no confirmó el inicio en 8 segundos. Cierra la aplicación, vuelve a abrirla y pulsa «Dictar por voz el pase» de nuevo.";
+      mostrarDiagnostico(null, mensaje);
+      self._activo = false;
+      if (reconocimientoActivo === self) reconocimientoActivo = null;
+      if (typeof self.onerror === "function") { try { self.onerror({ error: "audio-capture", message: mensaje }); } catch (e) {} }
+      if (typeof self.onend === "function") { try { self.onend(); } catch (e) {} }
+    }, 8000);
     Promise.resolve(pl.startRecording()).then(function () {
+      confirmado = true; clearTimeout(vigilante);
       if (!self._activo) return;
       mostrarDiagnostico(null, "");
       refrescarDiagnostico();
@@ -2205,6 +2220,7 @@
         try { self.onstart(); } catch (e) {}
       }
     }).catch(function (err) {
+      confirmado = true; clearTimeout(vigilante);
       var mensaje = (err && err.message) || String(err || "No se pudo activar el micrófono.");
       mostrarDiagnostico(null, mensaje);
       var codigo = codigoErrorVoz(mensaje);
@@ -2308,7 +2324,14 @@
     }
     try {
       var ta = cuadroTranscripcion();
-      if (!ta) return false;
+      if (!ta) {
+        try {
+          var previo = (store.session && store.session.borrador) || "";
+          store.session.borrador = (previo ? previo.replace(/\s+$/, "") + " " : "") + limpio;
+          guardar();
+          return true;
+        } catch (e2) { return false; }
+      }
       var descriptor = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value");
       var setter = descriptor && descriptor.set;
       var nuevo = (ta.value ? ta.value.replace(/\s+$/, "") + " " : "") + limpio;
@@ -2355,7 +2378,7 @@
     var intentosInstalacion = 0;
     var temporizadorInstalacion = setInterval(function () {
       intentosInstalacion += 1;
-      if (instalarReconocimientoNativo() || intentosInstalacion >= 20) {
+      if (instalarReconocimientoNativo() || intentosInstalacion >= 240) {
         clearInterval(temporizadorInstalacion);
       }
     }, 500);

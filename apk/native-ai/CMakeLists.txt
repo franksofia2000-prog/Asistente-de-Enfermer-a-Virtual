@@ -4,6 +4,12 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(ai_engine)
 
+# Nunca Debug: sin optimización Whisper no da abasto en tiempo real
+# (demostrado 2026-12-15: 36,4 s frente a 4,5 s por trozo en escritorio).
+set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
+  message(FATAL_ERROR "El nativo debe compilarse en Release, no en ${CMAKE_BUILD_TYPE}")
+endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -45,6 +51,7 @@ set(WHISPER_BUILD_SERVER OFF CACHE BOOL "" FORCE)
 add_subdirectory(vendor/whisper.cpp whisper.cpp)
 
 add_library(ai_engine SHARED src/main/cpp/ai_engine_jni.cpp)
+target_compile_options(ai_engine PRIVATE -O3 -DNDEBUG)
 target_link_libraries(ai_engine whisper llama log android)
 target_include_directories(ai_engine PRIVATE
     vendor/whisper.cpp/include

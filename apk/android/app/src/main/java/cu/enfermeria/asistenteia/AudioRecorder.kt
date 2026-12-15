@@ -5,8 +5,9 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import java.io.File
 import java.io.FileOutputStream
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
@@ -28,9 +29,18 @@ class AudioRecorder(
     private val recording = AtomicBoolean(false)
     private var thread: Thread? = null
     private var audioRecord: AudioRecord? = null
-    private val trabajador = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "whisper-trozos").apply { isDaemon = true }
-    }
+    // Cola con contrapresión (2026-12-15): si Whisper va más lento que la
+    // voz, los trozos en espera se FUSIONAN en uno más largo (hasta 30 s)
+    // en vez de acumularse sin límite; transcribir 30 s de una vez es más
+    // eficiente que tres trozos de 12 s con solape.
+    private val cola = LinkedBlockingQueue<ShortArray>()
+    private val finCola = AtomicBoolean(false)
+    private val encolados = AtomicInteger(0)
+    @Volatile var trozosEnCola: Int = 0; private set
+    @Volatile var ultimoTrozoMs: Long = 0; private set
+    @Volatile var fuenteAudio: String = ""; private set
+    @Volatile var picoMaximo: Int = 0; private set
+    private var trabajador: Thread? = null
     @Volatile var segundosGrabados: Int = 0; private set
     @Volatile var nivelPorcentaje: Int = 0; private set
     @Volatile var trozosTranscritos: Int = 0; private set
@@ -41,7 +51,7 @@ class AudioRecorder(
 
     private fun diag() {
         try {
-            onDiag("segundos=$segundosGrabados;nivel=$nivelPorcentaje;trozos=$trozosTranscritos;error=${ultimoError ?: ""}")
+            onDiag("segundos=$segundosGrabados;nivel=$nivelPorcentaje;trozos=$trozosTranscritos;encolados=$trozosEnCola;ultimoMs=$ultimoTrozoMs;fuente=$fuenteAudio;pico=$picoMaximo;error=${ultimoError ?: ""}")
         } catch (t: Throwable) {}
     }
     private fun error(msg: String) { ultimoError = msg; diag(); try { onError(msg) } catch (t: Throwable) {} }
@@ -56,7 +66,10 @@ class AudioRecorder(
             try {
                 val r = AudioRecord(fuente, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT, minBuf * 8)
-                if (r.state == AudioRecord.STATE_INITIALIZED) { rec = r; break }
+                if (r.state == AudioRecord.STATE_INITIALIZED) { rec = r
+                    fuenteAudio = when (fuente) { MediaRecorder.AudioSource.MIC -> "MIC"
+                        MediaRecorder.AudioSource.VOICE_RECOGNITION -> "VOICE_RECOGNITION"; else -> "CAMCORDER" }
+                    break }
                 r.release()
             } catch (t: Throwable) { /* probar la siguiente fuente */ }
         }
@@ -64,6 +77,22 @@ class AudioRecorder(
             "Micrófono no disponible: no se pudo inicializar. ¿Otra aplicación lo está usando?")
         audioRecord = grabadora
         recording.set(true)
+        finCola.set(false)
+        trabajador = Thread({
+            while (!finCola.get() || cola.isNotEmpty()) {
+                val primero = try { cola.poll(500, TimeUnit.MILLISECONDS) } catch (t: Throwable) { null } ?: continue
+                var fusion = primero
+                // Fusionar lo que ya espera, hasta 30 s en total.
+                while (fusion.size < SAMPLE_RATE * 30) {
+                    val siguiente = cola.poll() ?: break
+                    fusion = fusion + siguiente
+                }
+                trozosEnCola = cola.size
+                transcribirTrozo(fusion)
+                trozosEnCola = cola.size
+                diag()
+            }
+        }, "whisper-trozos").apply { isDaemon = true; start() }
         thread = Thread({
             try {
                 grabadora.startRecording()
@@ -74,7 +103,7 @@ class AudioRecorder(
                 writeWavHeader(out, 0)
                 val buffer = ShortArray(minBuf)
                 var totalSamples = 0L
-                var chunk = ShortArray(SAMPLE_RATE * 10)
+                var chunk = ShortArray(SAMPLE_RATE * 6)
                 var chunkLen = 0
                 // Solape de 2 s entre trozos: en un pase rapido una palabra
                 // cortada justo en el limite de 10 s se perdia. El siguiente
@@ -91,7 +120,7 @@ class AudioRecorder(
                         val bytes = ByteArray(read * 2)
                         for (i in 0 until read) {
                             val v = buffer[i].toInt()
-                            if (abs(v) > pico) pico = abs(v)
+                            if (abs(v) > pico) pico = abs(v); if (abs(v) > picoMaximo) picoMaximo = abs(v)
                             bytes[i * 2] = (v and 0xFF).toByte()
                             bytes[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
                         }
@@ -105,9 +134,9 @@ class AudioRecorder(
                             chunkLen += cabe; pos += cabe
                             if (chunkLen >= chunk.size) {
                                 val trozo = solape + chunk.copyOf(chunkLen)
-                                solape = chunk.copyOfRange(chunkLen - SAMPLE_RATE * 2, chunkLen)
-                                trabajador.execute { transcribirTrozo(trozo) }
-                                chunk = ShortArray(SAMPLE_RATE * 10); chunkLen = 0
+                                solape = chunk.copyOfRange(chunkLen - SAMPLE_RATE * 1, chunkLen)
+                                cola.put(trozo); trozosEnCola = cola.size; diag()
+                                chunk = ShortArray(SAMPLE_RATE * 6); chunkLen = 0
                             }
                         }
                         val ahora = System.currentTimeMillis()
@@ -124,7 +153,7 @@ class AudioRecorder(
                 }
                 if (chunkLen >= SAMPLE_RATE / 2) {
                     val trozo = solape + chunk.copyOf(chunkLen)
-                    trabajador.execute { transcribirTrozo(trozo) }
+                    cola.put(trozo); trozosEnCola = cola.size; diag()
                 }
                 try { out.close() } catch (t: Throwable) {}
                 try { rewriteWavHeader(wavFile, totalSamples.toInt()) } catch (t: Throwable) {}
@@ -147,12 +176,14 @@ class AudioRecorder(
                 error("Whisper no pudo cargar su modelo dentro del teléfono. Cierra otras aplicaciones, vuelve a abrir esta y pulsa Escuchar de nuevo.")
                 return
             }
+            val t0 = System.currentTimeMillis()
             val text = NativeAi.transcribeChunkSeguro(normalizarGanancia(samples))
+            ultimoTrozoMs = System.currentTimeMillis() - t0
             if (text.startsWith("\u0001ERROR:")) {
                 error(text.removePrefix("\u0001ERROR:"))
                 return
             }
-            trozosTranscritos++
+            if (text.isNotBlank()) trozosTranscritos++
             if (text.isNotBlank()) entregarTexto(text.trim()) else if (nivelPorcentaje <= 1) {
                 ultimoError = "Whisper no oyó voz en el último trozo (nivel del micrófono muy bajo). Habla cerca del teléfono."
             }
@@ -201,9 +232,12 @@ class AudioRecorder(
         thread = null
         // Esperar la transcripción del trozo final sin bloquear la interfaz:
         // stopRecording ya se llama en segundo plano desde el plugin.
+        finCola.set(true)
         try {
-            trabajador.shutdown()
-            trabajador.awaitTermination(180, TimeUnit.SECONDS)
+            trabajador?.join(180000)
+            if (trabajador?.isAlive == true) {
+                ultimoError = "Whisper no terminó de transcribir todo el audio en 3 minutos; quedó audio sin transcribir."
+            }
         } catch (t: Throwable) {}
         diag()
     }
