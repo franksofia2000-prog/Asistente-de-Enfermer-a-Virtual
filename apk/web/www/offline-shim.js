@@ -49,11 +49,12 @@
  * el plugin Capacitor LocalNotifications (registrado en la APK), con
  * allowWhileIdle para que suene a su hora aunque el teléfono duerma.
  *
- * Administrador: PIN simulado OFFLINE, como antes: se genera en el propio
- * teléfono y se devuelve como pinSimulado para mostrarlo en pantalla; NO se
- * envía ningún correo (no hay servidor de correo) y no se rompe el diseño
- * sin internet. Caduca a los 5 minutos, máximo 3 intentos y otro
- * dispositivo nunca cierra la sesión automáticamente.
+ * Administrador: PIN REAL por correo. Lo genera y lo envía el servidor
+ * (Apps Script) a la dirección fija del administrador; en el teléfono
+ * nunca se genera ni se muestra ningún PIN. Es la única parte que usa
+ * internet, y solo al abrir el panel: el resto sigue sin conexión.
+ * Caduca a los 5 minutos, máximo 3 intentos y otro dispositivo nunca
+ * cierra la sesión automáticamente: solo con «Expulsar administrador».
  * ========================================================================== */
 (function () {
   "use strict";
@@ -100,11 +101,14 @@
       stats: { altas: 0, notasRegistradas: 0, tareasCompletadas: 0, minutosAhorrados: 0 },
       profile: null,
       admin: {
-        email: ADMIN_EMAIL_DEFECTO, pin: null, pinExpiraEn: null,
+        email: ADMIN_EMAIL_DEFECTO, pinExpiraEn: null,
         intentosFallidos: 0, bloqueado: false, dispositivoVinculado: false,
         ultimoAcceso: null, sesionNombre: null, sesionDispositivo: null,
         sesionDispositivoId: null, sesionDesde: null, verificadoNombre: null,
         verificadoDispositivo: null, verificadoDispositivoId: null,
+        /* Tokens del servidor: solo para llamar al servidor; getState
+           nunca los expone a la pantalla. */
+        tokenSesion: null, tokenExpulsar: null,
       },
       sync: { modo: "ambas", ultimaSincronizacion: null },
       adminLogs: [],
@@ -121,6 +125,9 @@
         Object.keys(base).forEach(function (k) { if (s[k] === undefined) s[k] = base[k]; });
         Object.keys(base.session).forEach(function (k) { if (s.session[k] === undefined) s.session[k] = base.session[k]; });
         Object.keys(base.admin).forEach(function (k) { if (s.admin[k] === undefined) s.admin[k] = base.admin[k]; });
+        /* El PIN ya no vive en el teléfono: se borra el que pudiera
+           quedar guardado de la versión anterior. */
+        delete s.admin.pin;
         Object.keys(base.seq).forEach(function (k) { if (!s.seq[k]) s.seq[k] = 1; });
         return s;
       }
@@ -437,7 +444,9 @@
         diasUso: store.profile.diasUso, acciones: store.profile.acciones,
       } : null,
       admin: {
-        email: a.email, pinPendiente: Boolean(a.pin), pinExpiraEn: a.pinExpiraEn,
+        email: a.email,
+        pinPendiente: Boolean(a.pinExpiraEn && new Date(a.pinExpiraEn).getTime() > Date.now()),
+        pinExpiraEn: a.pinExpiraEn,
         intentosRestantes: Math.max(0, 3 - a.intentosFallidos),
         bloqueado: Boolean(a.bloqueado),
         dispositivoVinculado: Boolean(a.dispositivoVinculado),
@@ -1187,22 +1196,7 @@
   var acciones = {
     getState: function () { return getState(); },
 
-    /* Instalación nueva EN CERO: solo crea las filas base vacías si
-       faltan; nunca siembra pacientes ficticios ni sobrescribe datos. */
-    seedDemo: function () {
-      store.baseCreada = true;
-      guardar();
-      return { seeded: false };
-    },
 
-    /* Deja la aplicación como una instalación nueva: cero pacientes, cero
-       tareas, cero notas, sin datos ficticios. */
-    resetDemo: function () {
-      store = vacio();
-      store.baseCreada = true;
-      guardar();
-      return { ok: true };
-    },
 
     registerUser: function (args) {
       var nombre = textoObligatorio(args && args.nombre, "tu nombre", 60);
@@ -1650,11 +1644,6 @@
     throw new Error("Hay una propuesta de Qwen esperando: acéptala o descártala en el chat de Qwen para que se anote y se reinicien los chats.");
   };
 
-  /* La demostración del pase simulado no existe en la aplicación
-     instalada: nada de notas ficticias en un servicio real. */
-  acciones.runDemoPase = function () {
-    throw new Error("La demostración no está disponible en la aplicación instalada: dicta el pase real con «Dictar por voz el pase».");
-  };
 
   /* --------------------------- chat y pendientes ------------------------- */
   acciones.sendChatMessage = function (args) {
@@ -1750,94 +1739,129 @@
     return { ok: true };
   };
 
-  /* ------------------- administrador (PIN simulado) ---------------------- */
-  /* Sin servidor de correo el PIN se genera en el propio teléfono y se
-     devuelve como pinSimulado para mostrarlo en pantalla, igual que en la
-     vista previa. No se envía ningún correo y no se finge un envío que no
-     existe. Caduca a los 5 minutos; tres fallos bloquean el acceso. */
+  /* ---------------- administrador (PIN real por correo) ------------------ */
+  /* El PIN lo genera y lo envía el servidor de Apps Script a la dirección
+     fija del administrador (franksofia2000@gmail.com): en el teléfono
+     nunca se genera, se guarda ni se muestra ningún PIN. Es la única
+     parte de la aplicación que usa internet, y solo al abrir el panel;
+     todo lo demás sigue trabajando sin conexión. Caduca a los 5 minutos,
+     máximo 3 intentos y otro dispositivo nunca cierra la sesión
+     automáticamente: solo si pulsa «Expulsar administrador» tras
+     verificar el PIN. Content-Type text/plain evita el preflight CORS. */
+  var ADMIN_SERVIDOR_URL = "https://script.google.com/macros/s/AKfycbxiCL-Oq3u-_z7N4utj7N5NPwJgFRQKLniXLr61W2yF0GPBIXZCbOktpC5vs8QrZfl3PA/exec";
+  var ERROR_RED_ADMIN = "No se pudo contactar con el servidor del administrador. " +
+    "Hace falta internet solo para el panel de administrador; el resto de la " +
+    "aplicación sigue trabajando sin conexión. Revisa la conexión e inténtalo de nuevo.";
+
+  function llamarServidorAdmin(datos) {
+    if (!fetchOriginal) return Promise.reject(new Error(ERROR_RED_ADMIN));
+    /* El servidor de correo puede tardar: se le dan 90 segundos antes de
+       dar error, para no cortar una respuesta que viene en camino. */
+    var control = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var temporizador = control ? setTimeout(function () { control.abort(); }, 90000) : null;
+    var opciones = {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(datos),
+    };
+    if (control) opciones.signal = control.signal;
+    return fetchOriginal(ADMIN_SERVIDOR_URL, opciones).then(function (respuesta) {
+      if (temporizador) clearTimeout(temporizador);
+      return respuesta.text().then(function (texto) {
+        var cuerpo = null;
+        try { cuerpo = JSON.parse(texto); } catch (e) { cuerpo = null; }
+        if (!cuerpo || typeof cuerpo !== "object") throw new Error(ERROR_RED_ADMIN);
+        return cuerpo;
+      });
+    }).catch(function (e) {
+      if (temporizador) clearTimeout(temporizador);
+      if (e && e.message === ERROR_RED_ADMIN) throw e;
+      throw new Error(ERROR_RED_ADMIN);
+    });
+  }
+
+  function datosAdmin(accion, quien, extra) {
+    var datos = {
+      accion: accion, nombre: quien.nombre,
+      dispositivo: quien.dispositivo, dispositivoId: quien.dispositivoId,
+    };
+    if (extra) Object.keys(extra).forEach(function (k) { datos[k] = extra[k]; });
+    return datos;
+  }
+
+  function aplicarIntentos(adm, respuesta) {
+    if (respuesta && respuesta.intentosRestantes != null) {
+      var restantes = Math.max(0, Math.min(3, Number(respuesta.intentosRestantes) || 0));
+      adm.intentosFallidos = 3 - restantes;
+      return restantes;
+    }
+    return Math.max(0, 3 - adm.intentosFallidos);
+  }
+
   acciones.requestAdminPin = function (args) {
     var quien = quienDe(args);
     var adm = store.admin;
-    if (adm.bloqueado) {
-      logAcceso(quien, "bloqueado", adm.intentosFallidos);
-      guardar();
-      return { enviado: false, bloqueado: true, pinSimulado: null, expiraEn: null };
-    }
-    /* Si ya hay un PIN vigente generado hace menos de 60 s, no se genera
-       otro (el anterior no se invalida) ni se registra una fila nueva: se
-       devuelve el mismo PIN con su misma caducidad. */
-    if (adm.pin && adm.pinExpiraEn) {
-      var expiraMs = new Date(adm.pinExpiraEn).getTime();
-      var generadoEn = expiraMs - 5 * 60 * 1000;
-      if (expiraMs > Date.now() && Date.now() - generadoEn < 60 * 1000) {
-        return { enviado: true, bloqueado: false, pinSimulado: adm.pin, expiraEn: adm.pinExpiraEn };
+    adm.email = ADMIN_EMAIL_DEFECTO;
+    return llamarServidorAdmin(datosAdmin("solicitarPin", quien)).then(function (r) {
+      adm.bloqueado = Boolean(r.bloqueado);
+      if (r.enviado) {
+        adm.pinExpiraEn = r.expiraEn ||
+          new Date(Date.now() + 5 * 60 * 1000).toISOString();
+        logAcceso(quien, "solicitud", adm.intentosFallidos);
+      } else if (r.motivo === "espera") {
+        /* El PIN anterior sigue vigente: no se envió otro todavía. */
+        if (r.expiraEn) adm.pinExpiraEn = r.expiraEn;
+        logAcceso(quien, "solicitud", adm.intentosFallidos);
+      } else {
+        if (adm.bloqueado) adm.pinExpiraEn = null;
+        logAcceso(quien, adm.bloqueado ? "bloqueado" : "fallido", adm.intentosFallidos);
       }
-    }
-    var pin = String(Math.floor(1000 + Math.random() * 9000));
-    adm.pin = pin;
-    adm.pinExpiraEn = new Date(Date.now() + 5 * 60 * 1000).toISOString();
-    logAcceso(quien, "solicitud", adm.intentosFallidos);
-    guardar();
-    return { enviado: true, bloqueado: false, pinSimulado: pin, expiraEn: adm.pinExpiraEn };
+      guardar();
+      return {
+        enviado: Boolean(r.enviado), bloqueado: adm.bloqueado,
+        expiraEn: adm.pinExpiraEn, motivo: r.motivo || null,
+        esperaSegundos: r.esperaSegundos != null ? r.esperaSegundos : null,
+      };
+    });
   };
 
-  /* Comprueba el PIN vigente contando los fallos. Devuelve null si es
-     correcto, o el motivo del fallo («bloqueado», «sin_pin», «caducado»,
-     «incorrecto») ya registrado en el historial de accesos. */
-  function comprobarPin(quien, pinIntroducido) {
+  /* Aplica la respuesta de verificarPin del servidor al almacén local
+     (sesión propia, sesión de otro a la espera de expulsar, o fallo ya
+     contado por el servidor) y devuelve la forma que espera la pantalla. */
+  function aplicarVerificacion(quien, r) {
     var adm = store.admin;
-    if (adm.bloqueado) {
-      logAcceso(quien, "bloqueado", adm.intentosFallidos);
-      guardar();
-      return "bloqueado";
-    }
-    if (!adm.pin || !adm.pinExpiraEn) {
-      logAcceso(quien, "fallido", adm.intentosFallidos);
-      guardar();
-      return "sin_pin";
-    }
-    if (new Date(adm.pinExpiraEn).getTime() < Date.now()) {
-      adm.pin = null;
-      adm.pinExpiraEn = null;
-      logAcceso(quien, "fallido", adm.intentosFallidos);
-      guardar();
-      return "caducado";
-    }
-    if (!/^\d{4}$/.test(String(pinIntroducido || "")) || String(pinIntroducido) !== adm.pin) {
-      /* Un intento fallido jamás toca la sesión abierta en otro
-         dispositivo: solo suma el fallo y, al tercero, bloquea. */
-      adm.intentosFallidos += 1;
-      adm.bloqueado = adm.intentosFallidos >= 3;
-      if (adm.bloqueado) { adm.pin = null; adm.pinExpiraEn = null; }
+    adm.email = ADMIN_EMAIL_DEFECTO;
+    adm.bloqueado = Boolean(r.bloqueado);
+    var intentosRestantes = aplicarIntentos(adm, r);
+    if (!r.ok) {
+      if (r.motivo === "caducado" || r.motivo === "sin_pin" || adm.bloqueado) {
+        adm.pinExpiraEn = null;
+      }
       logAcceso(quien, adm.bloqueado ? "bloqueado" : "fallido", adm.intentosFallidos);
       guardar();
-      return "incorrecto";
-    }
-    return null;
-  }
-
-  acciones.verifyAdminPin = function (args) {
-    var quien = quienDe(args);
-    var adm = store.admin;
-    var fallo = comprobarPin(quien, args && args.pin);
-    if (fallo) {
       return {
-        ok: false, bloqueado: Boolean(adm.bloqueado),
-        intentosRestantes: Math.max(0, 3 - adm.intentosFallidos),
-        motivo: fallo, sesionDeOtro: false, puedeExpulsar: false,
+        ok: false, bloqueado: adm.bloqueado, intentosRestantes: intentosRestantes,
+        motivo: r.motivo || "incorrecto", sesionDeOtro: false, puedeExpulsar: false,
+        sesionActual: null,
       };
     }
     var fecha = ahora();
-    var sesionEsDeOtro =
-      adm.dispositivoVinculado && adm.sesionDispositivoId !== null &&
-      adm.sesionDispositivoId !== quien.dispositivoId;
-    if (sesionEsDeOtro) {
+    adm.pinExpiraEn = null;
+    adm.intentosFallidos = 0;
+    adm.bloqueado = false;
+    if (r.sesionDeOtro) {
       /* PIN correcto, pero la sesión del otro dispositivo NO se cierra ni
          se sustituye automáticamente: este queda solo como verificado,
          a la espera de que pulse «Expulsar administrador». */
-      adm.pin = null;
-      adm.pinExpiraEn = null;
-      adm.intentosFallidos = 0;
+      adm.tokenSesion = null;
+      adm.tokenExpulsar = r.tokenExpulsar || null;
+      adm.dispositivoVinculado = true;
+      if (r.sesionActual) {
+        adm.sesionNombre = r.sesionActual.nombre || null;
+        adm.sesionDispositivo = r.sesionActual.dispositivo || null;
+        adm.sesionDesde = r.sesionActual.desde || null;
+      }
+      adm.sesionDispositivoId = "otro-dispositivo";
       adm.verificadoNombre = quien.nombre;
       adm.verificadoDispositivo = quien.dispositivo;
       adm.verificadoDispositivoId = quien.dispositivoId;
@@ -1845,15 +1869,15 @@
       guardar();
       return {
         ok: true, bloqueado: false, intentosRestantes: 3, motivo: "correcto",
-        sesionDeOtro: true, puedeExpulsar: true,
+        sesionDeOtro: true, puedeExpulsar: Boolean(r.puedeExpulsar),
+        sesionActual: r.sesionActual || null,
       };
     }
-    adm.pin = null;
-    adm.pinExpiraEn = null;
-    adm.intentosFallidos = 0;
+    var mismaSesion = adm.sesionDispositivoId === quien.dispositivoId && adm.sesionDesde;
+    adm.tokenSesion = r.tokenSesion || null;
+    adm.tokenExpulsar = null;
     adm.dispositivoVinculado = true;
     adm.ultimoAcceso = fecha;
-    var mismaSesion = adm.sesionDispositivoId === quien.dispositivoId && adm.sesionDesde;
     adm.sesionNombre = quien.nombre;
     adm.sesionDispositivo = quien.dispositivo;
     adm.sesionDispositivoId = quien.dispositivoId;
@@ -1865,12 +1889,23 @@
     guardar();
     return {
       ok: true, bloqueado: false, intentosRestantes: 3, motivo: "correcto",
-      sesionDeOtro: false, puedeExpulsar: false,
+      sesionDeOtro: false, puedeExpulsar: false, sesionActual: null,
     };
+  }
+
+  function verificarPinEnServidor(quien, pin) {
+    return llamarServidorAdmin(datosAdmin("verificarPin", quien, {
+      pin: String(pin == null ? "" : pin),
+    })).then(function (r) { return aplicarVerificacion(quien, r); });
+  }
+
+  acciones.verifyAdminPin = function (args) {
+    return verificarPinEnServidor(quienDe(args), args && args.pin);
   };
 
-  /* Cambia el correo del administrador solo tras introducir el PIN
-     vigente del registro anterior. */
+  /* El correo del administrador es fijo en el servidor y no se puede
+     cambiar desde la aplicación: se verifica el PIN contra el servidor
+     (con sus intentos y su bloqueo) y el correo queda como está. */
   acciones.setAdminEmail = function (args) {
     var quien = quienDe(args);
     var adm = store.admin;
@@ -1878,93 +1913,107 @@
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       throw new Error("Escribe un correo válido para el administrador.");
     }
-    var fallo = comprobarPin(quien, args && args.pin);
-    if (fallo) {
+    return verificarPinEnServidor(quien, args && args.pin).then(function (r) {
+      adm.email = ADMIN_EMAIL_DEFECTO;
+      guardar();
       return {
-        ok: false, bloqueado: Boolean(adm.bloqueado),
-        intentosRestantes: Math.max(0, 3 - adm.intentosFallidos), motivo: fallo,
+        ok: false,
+        motivo: r.ok ? "correo_fijo" : r.motivo,
+        intentosRestantes: r.intentosRestantes, bloqueado: r.bloqueado,
       };
-    }
-    adm.email = email;
-    adm.pin = null;
-    adm.pinExpiraEn = null;
-    adm.intentosFallidos = 0;
-    logAcceso(quien, "correcto", 0);
-    guardar();
-    return { ok: true, bloqueado: false, intentosRestantes: 3, motivo: "cambiado" };
+    });
   };
 
   acciones.expelAdminSession = function (args) {
     var quien = quienDe(args);
     var adm = store.admin;
-    if (!adm.dispositivoVinculado || !adm.sesionDispositivoId) {
-      return { ok: false, motivo: "sin_sesion" };
-    }
-    if (adm.sesionDispositivoId === quien.dispositivoId) {
-      return { ok: false, motivo: "es_tu_sesion" };
-    }
-    if (adm.verificadoDispositivoId !== quien.dispositivoId) {
+    if (!adm.tokenExpulsar) {
       /* Sin PIN verificado en este dispositivo no se puede cerrar la
          sesión de nadie: el intento queda registrado y la sesión del
          administrador sigue abierta, intacta. */
-      logAcceso(quien, "fallido", adm.intentosFallidos);
-      guardar();
-      return { ok: false, motivo: "sin_verificacion" };
+      if (adm.dispositivoVinculado) {
+        logAcceso(quien, "fallido", adm.intentosFallidos);
+        guardar();
+      }
+      return { ok: false, motivo: adm.dispositivoVinculado ? "sin_verificacion" : "sin_sesion" };
     }
-    var fecha = ahora();
-    adm.sesionNombre = quien.nombre;
-    adm.sesionDispositivo = quien.dispositivo;
-    adm.sesionDispositivoId = quien.dispositivoId;
-    adm.sesionDesde = fecha;
-    adm.ultimoAcceso = fecha;
+    return llamarServidorAdmin(datosAdmin("expulsar", quien, {
+      tokenExpulsar: adm.tokenExpulsar,
+    })).then(function (r) {
+      if (!r.ok) {
+        adm.bloqueado = Boolean(r.bloqueado);
+        logAcceso(quien, adm.bloqueado ? "bloqueado" : "fallido", adm.intentosFallidos);
+        guardar();
+        return { ok: false, motivo: r.motivo || "sin_verificacion" };
+      }
+      var fecha = ahora();
+      adm.tokenSesion = r.tokenSesion || null;
+      adm.tokenExpulsar = null;
+      adm.pinExpiraEn = null;
+      adm.intentosFallidos = 0;
+      adm.bloqueado = false;
+      adm.dispositivoVinculado = true;
+      adm.sesionNombre = quien.nombre;
+      adm.sesionDispositivo = quien.dispositivo;
+      adm.sesionDispositivoId = quien.dispositivoId;
+      adm.sesionDesde = fecha;
+      adm.ultimoAcceso = fecha;
+      adm.verificadoNombre = null;
+      adm.verificadoDispositivo = null;
+      adm.verificadoDispositivoId = null;
+      logAcceso(quien, "expulsion", 0);
+      guardar();
+      return { ok: true, motivo: r.motivo || "expulsada" };
+    });
+  };
+
+  function limpiarSesionLocalAdmin(adm) {
+    adm.dispositivoVinculado = false;
+    adm.sesionNombre = null;
+    adm.sesionDispositivo = null;
+    adm.sesionDispositivoId = null;
+    adm.sesionDesde = null;
     adm.verificadoNombre = null;
     adm.verificadoDispositivo = null;
     adm.verificadoDispositivoId = null;
-    logAcceso(quien, "expulsion", 0);
-    guardar();
-    return { ok: true, motivo: "expulsada" };
-  };
+    adm.tokenSesion = null;
+    adm.tokenExpulsar = null;
+  }
 
   acciones.unlinkAdminDevice = function (args) {
     var quien = quienDe(args);
     var adm = store.admin;
-    if (!adm.dispositivoVinculado) return { ok: false, motivo: "sin_sesion" };
-    var esDueno = adm.sesionDispositivoId === null ||
-      adm.sesionDispositivoId === quien.dispositivoId;
-    if (!esDueno) {
-      logAcceso(quien, "fallido", adm.intentosFallidos);
-      guardar();
-      return { ok: false, motivo: "sin_permiso" };
+    if (!adm.tokenSesion) {
+      if (adm.dispositivoVinculado) {
+        /* La sesión abierta es de otro dispositivo: desde aquí no se
+           cierra sin verificar el PIN y pulsar «Expulsar administrador». */
+        logAcceso(quien, "fallido", adm.intentosFallidos);
+        guardar();
+        return { ok: false, motivo: "sin_permiso" };
+      }
+      return { ok: false, motivo: "sin_sesion" };
     }
-    adm.dispositivoVinculado = false;
-    adm.pin = null;
-    adm.pinExpiraEn = null;
-    adm.sesionNombre = null;
-    adm.sesionDispositivo = null;
-    adm.sesionDispositivoId = null;
-    adm.sesionDesde = null;
-    adm.verificadoNombre = null;
-    adm.verificadoDispositivo = null;
-    adm.verificadoDispositivoId = null;
-    logAcceso(quien, "expulsion", adm.intentosFallidos);
-    guardar();
-    return { ok: true, motivo: "cerrada" };
+    return llamarServidorAdmin(datosAdmin("cerrarSesion", quien, {
+      tokenSesion: adm.tokenSesion,
+    })).then(function (r) {
+      /* Si el servidor rechaza el token, esa sesión ya no existe allí:
+         la copia local se limpia igual para no quedar vinculada a nada.
+         Sin conexión no se llega aquí: el error deja la sesión intacta
+         para poder reintentarlo. */
+      limpiarSesionLocalAdmin(adm);
+      adm.pinExpiraEn = null;
+      logAcceso(quien, r.ok ? "expulsion" : "fallido", adm.intentosFallidos);
+      guardar();
+      return { ok: Boolean(r.ok), motivo: r.motivo || (r.ok ? "cerrada" : "sin_sesion") };
+    });
   };
 
+  /* La pantalla todavía llama a esta acción, pero ya no puede desbloquear
+     nada: el bloqueo y los intentos los decide el servidor. Solo limpia
+     la sesión guardada en este teléfono. */
   acciones.resetAdminAccess = function () {
     var adm = store.admin;
-    adm.bloqueado = false;
-    adm.intentosFallidos = 0;
-    adm.pin = null;
-    adm.pinExpiraEn = null;
-    adm.dispositivoVinculado = false;
-    adm.sesionNombre = null;
-    adm.sesionDispositivo = null;
-    adm.sesionDispositivoId = null;
-    adm.sesionDesde = null;
-    adm.verificadoNombre = null;
-    adm.verificadoDispositivo = null;
-    adm.verificadoDispositivoId = null;
+    limpiarSesionLocalAdmin(adm);
     guardar();
     return { ok: true };
   };
