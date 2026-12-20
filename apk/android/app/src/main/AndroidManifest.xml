@@ -15,8 +15,14 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <!-- Sin INTERNET en el manifiesto a propósito: la app no lo necesita.
-         (Capacitor/WebView no exige el permiso para cargar assets locales.) -->
+    <!-- INTERNET (reparación 2026-12-20): SOLO para pedir/verificar el PIN
+         de administrador por correo (servidor Apps Script). Sin este
+         permiso Android bloquea toda salida de red y el PIN nunca se
+         pedía, aunque hubiera WiFi (fallo real de la apk-14: el PIN no
+         llegaba nunca). Todo lo clínico sigue 100 % offline: ninguna
+         otra parte de la app hace llamadas de red. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <uses-feature android:name="android.hardware.microphone" android:required="true" />
 

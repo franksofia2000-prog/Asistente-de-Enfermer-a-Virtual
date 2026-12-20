@@ -80,8 +80,11 @@ class AudioRecorder(
             while (!finCola.get() || cola.isNotEmpty()) {
                 val primero = try { cola.poll(500, TimeUnit.MILLISECONDS) } catch (t: Throwable) { null } ?: continue
                 var fusion = primero
-                // Fusionar lo que ya espera, hasta 30 s en total.
-                while (fusion.size < SAMPLE_RATE * 30) {
+                // Fusionar lo que ya espera, hasta 12 s en total (antes
+                // 30 s: si Whisper se atrasaba, el texto llegaba en
+                // bloques enormes y tardísimos; 12 s limita ese atraso
+                // sin perder la eficiencia de trozos algo mayores).
+                while (fusion.size < SAMPLE_RATE * 12) {
                     val siguiente = cola.poll() ?: break
                     fusion = fusion + siguiente
                 }
@@ -101,13 +104,22 @@ class AudioRecorder(
                 writeWavHeader(out, 0)
                 val buffer = ShortArray(minBuf)
                 var totalSamples = 0L
-                var chunk = ShortArray(SAMPLE_RATE * 6)
+                // Reparación 2026-12-20 (dictado lento): antes se cortaba
+                // en bloques fijos de 6 s (+1 s de solape = 7 s de audio)
+                // y no aparecía ni una palabra hasta transcribir el bloque
+                // entero; si Whisper iba más lento que la voz, la cola se
+                // fusionaba hasta 30 s y el atraso crecía sin límite.
+                // Ahora se corta por FRASES, como el dictado del teléfono:
+                // al detectar una pausa de 0,6 s tras al menos 2,5 s de
+                // voz, ese trozo se transcribe ya; solo si se habla sin
+                // parar se fuerza el corte a los 8 s, con 0,5 s de solape
+                // para no perder la palabra del límite (se deduplica al
+                // entregar, ver entregarTexto).
+                var chunk = ShortArray(SAMPLE_RATE * 8)
                 var chunkLen = 0
-                // Solape de 2 s entre trozos: en un pase rapido una palabra
-                // cortada justo en el limite de 10 s se perdia. El siguiente
-                // trozo empieza con los ultimos 2 s y el texto repetido se
-                // deduplica al entregar (ver entregarTexto).
                 var solape = ShortArray(0)
+                var silencioMuestras = 0
+                var vozEnTrozo = false
                 var pico = 0
                 var ultimoDiag = System.currentTimeMillis()
                 while (recording.get()) {
@@ -125,16 +137,31 @@ class AudioRecorder(
                         try { out.write(bytes) } catch (t: Throwable) {}
                         totalSamples += read
                         segundosGrabados = (totalSamples / SAMPLE_RATE).toInt()
+                        // Nivel del bloque para detectar pausas (RMS).
+                        var sumaCuadrados = 0.0
+                        for (i in 0 until read) {
+                            val v = buffer[i].toDouble(); sumaCuadrados += v * v
+                        }
+                        val rms = kotlin.math.sqrt(sumaCuadrados / read)
+                        if (rms < 250.0) silencioMuestras += read
+                        else { silencioMuestras = 0; if (rms > 450.0) vozEnTrozo = true }
                         var pos = 0
                         while (pos < read) {
                             val cabe = minOf(chunk.size - chunkLen, read - pos)
                             System.arraycopy(buffer, pos, chunk, chunkLen, cabe)
                             chunkLen += cabe; pos += cabe
-                            if (chunkLen >= chunk.size) {
+                            val pausaDeFrase = vozEnTrozo &&
+                                chunkLen >= SAMPLE_RATE * 5 / 2 &&
+                                silencioMuestras >= SAMPLE_RATE * 3 / 5
+                            if (pausaDeFrase || chunkLen >= chunk.size) {
                                 val trozo = solape + chunk.copyOf(chunkLen)
-                                solape = chunk.copyOfRange(chunkLen - SAMPLE_RATE * 1, chunkLen)
+                                // Solape solo en corte forzado (sin pausa):
+                                // en pausa natural la frase ya terminó.
+                                solape = if (pausaDeFrase) ShortArray(0)
+                                    else chunk.copyOfRange(chunkLen - SAMPLE_RATE / 2, chunkLen)
                                 cola.put(trozo); trozosEnCola = cola.size; diag()
-                                chunk = ShortArray(SAMPLE_RATE * 6); chunkLen = 0
+                                chunk = ShortArray(SAMPLE_RATE * 8); chunkLen = 0
+                                silencioMuestras = 0; vozEnTrozo = false
                             }
                         }
                         val ahora = System.currentTimeMillis()

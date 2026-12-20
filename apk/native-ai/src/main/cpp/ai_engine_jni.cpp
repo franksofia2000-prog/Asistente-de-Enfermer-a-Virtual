@@ -99,14 +99,14 @@ static std::string whisper_run(whisper_context* ctx, const std::vector<float>& p
     params.no_context = true;
     // Prompt inicial con vocabulario del pase: ayuda con habla rapida,
     // numeros de cama, horas y terminos de enfermeria en espanol.
-    params.initial_prompt = "Pase de guardia de enfermeria en Cuba. Cama 5, cama 9, cama 12. Antibioticoterapia, temperatura, curacion de la herida, paciente afebril, tolera la via oral, hemograma, laboratorio, salon de operaciones, signos vitales, hidratacion, dipirona, ceftriaxona, furosemida.";
+    params.initial_prompt = "Pase de enfermeria en Cuba: cama, afebril, hemograma, laboratorio, salon de operaciones, dipirona, ceftriaxona."; // corto a proposito (2026-12-20): se prellena en cada trozo y uno largo retrasaba cada frase
     params.n_threads = 4;
     // Contexto de audio proporcional al trozo (50 frames/s): con el valor
     // por defecto (1500 = 30 s) cada trozo de 10 s pagaba el codificador
     // completo de 30 s en un procesador modesto y el primer texto tardaba
     // decenas de segundos en aparecer.
-    int audio_ctx = (int)std::ceil((double)pcm.size() / 16000.0 * 50.0) + 64;
-    if (audio_ctx < 256) audio_ctx = 256;
+    int audio_ctx = (int)std::ceil((double)pcm.size() / 16000.0 * 50.0) + 32;
+    if (audio_ctx < 160) audio_ctx = 160; // frases cortas por pausa: no pagar 5 s de codificador
     if (audio_ctx > 1500) audio_ctx = 1500;
     params.audio_ctx = audio_ctx;
     LOGI("whisper_full: %zu muestras, audio_ctx=%d", pcm.size(), audio_ctx);

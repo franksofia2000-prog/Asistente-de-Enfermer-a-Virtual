@@ -12,6 +12,8 @@ import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import java.io.File
+import android.os.Build
+import android.speech.SpeechRecognizer
 
 /**
  * Plugin Capacitor "AiEngine": el puente entre la web (offline-shim.js) y
@@ -321,5 +323,29 @@ class AiEnginePlugin : Plugin() {
             android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ tg.release() }, 400)
         } catch (e: Exception) { /* el tono es un aviso, nunca un fallo */ }
         call.resolve(JSObject().put("played", true))
+    }
+
+    /**
+     * Diagnóstico (2026-12-20) de la ruta ALTERNATIVA de dictado: el
+     * reconocimiento sin internet del propio teléfono. NO se usa para
+     * dictar (sigue Whisper) ni se impone: solo informa de si este
+     * teléfono podría hacerlo, para decidir con datos si algún día se
+     * cambia. El dictado normal del teclado puede ir por internet; el
+     * de verdad sin internet exige createOnDeviceSpeechRecognizer
+     * (Android 12/API 31+) y el paquete de español instalado, que solo
+     * se puede comprobar en el propio teléfono.
+     */
+    @PluginMethod
+    fun estadoDictadoTelefono(call: PluginCall) {
+        val ret = JSObject()
+        ret.put("apiAndroid", Build.VERSION.SDK_INT)
+        ret.put("reconocimientoDisponible",
+            try { SpeechRecognizer.isRecognitionAvailable(context) } catch (t: Throwable) { false })
+        ret.put("sinInternetDisponible",
+            if (Build.VERSION.SDK_INT >= 31) {
+                try { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }
+                catch (t: Throwable) { false }
+            } else false)
+        call.resolve(ret)
     }
 }

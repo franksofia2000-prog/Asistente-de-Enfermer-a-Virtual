@@ -992,9 +992,24 @@
   }
 
   /* Cierre de una propuesta decidida del todo: ambos chats se reinician
-     sin mensajes anteriores, el borrador se vacía y el audio se borra. */
+     sin mensajes anteriores, el borrador se vacía y el audio se borra.
+     Reparación 2026-12-20: si quedaron notas sin cama, el chat NO puede
+     nacer vacío («chat reiniciado» y nadie pregunta nada, aunque el
+     aviso diga que hay una nota sin asignar): nace con la pregunta de
+     la IA citando la primera nota pendiente, para que «Ir al chat a
+     responder» lleve a una pregunta visible y contestable. */
   function cerrarPropuesta(resumen, resueltos) {
     store.chat = [];
+    var pendiente = store.pendingNotes.slice().sort(function (x, y) { return x.id - y.id; })[0];
+    if (pendiente) {
+      store.chat.push({
+        id: nextId("chat"), autor: "ia",
+        texto: "Me quedó esta nota sin cama: " + pendiente.texto +
+          " ¿De qué cama es? Escríbeme el número (por ejemplo: cama 7, o solo 7), " +
+          "el número en palabras (cama siete) o el nombre del paciente.",
+        pendingNoteId: pendiente.id, createdAt: ahora(),
+      });
+    }
     store.session.estado = "inactiva";
     store.session.audioBorrado = true;
     store.session.demoCorrida = false;
@@ -1646,6 +1661,65 @@
 
 
   /* --------------------------- chat y pendientes ------------------------- */
+  /* Reparación 2026-12-20 (prueba real de Jordanys): antes el chat solo
+     contestaba si el mensaje era exactamente «cama N» y había una nota
+     pendiente; cualquier otra cosa («1», «uno», el nombre, una pregunta)
+     quedaba en silencio y parecía que la IA no respondía. Ahora el chat
+     SIEMPRE contesta, entiende el número suelto, en palabras o el nombre
+     del paciente, y si no entiende repite la nota pendiente y las camas
+     ocupadas para que la enfermera pueda responder. */
+  var NUMEROS_PALABRA = {
+    uno: 1, una: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6,
+    siete: 7, ocho: 8, nueve: 9, diez: 10, once: 11, doce: 12,
+    trece: 13, catorce: 14, quince: 15, dieciseis: 16, diecisiete: 17,
+    dieciocho: 18, diecinueve: 19, veinte: 20, veintiuno: 21,
+    veintidos: 22, veintitres: 23, veinticuatro: 24, veinticinco: 25,
+    veintiseis: 26, veintisiete: 27, veintiocho: 28, veintinueve: 29,
+    treinta: 30, cuarenta: 40, cincuenta: 50, sesenta: 60, setenta: 70,
+    ochenta: 80, noventa: 90
+  };
+  function camaEnTexto(texto) {
+    var norm = sinAcentos(texto);
+    var m = norm.match(/cama\s*(\d{1,3})/) || norm.match(/^\s*(\d{1,3})\s*\.?\s*$/);
+    if (m) return Number(m[1]);
+    var palabras = norm.replace(/[^a-z\s]/g, " ").split(/\s+/).filter(Boolean);
+    for (var i = 0; i < palabras.length; i++) {
+      if (NUMEROS_PALABRA[palabras[i]] != null) {
+        var total = NUMEROS_PALABRA[palabras[i]];
+        // «treinta y cinco»: decena + y + unidad.
+        if (total >= 30 && palabras[i + 1] === "y" &&
+            NUMEROS_PALABRA[palabras[i + 2]] != null && NUMEROS_PALABRA[palabras[i + 2]] < 10) {
+          total += NUMEROS_PALABRA[palabras[i + 2]];
+        }
+        return total;
+      }
+    }
+    return null;
+  }
+  function pacienteEnTexto(texto) {
+    var norm = " " + sinAcentos(texto).replace(/[^a-z\s]/g, " ") + " ";
+    var encontrados = store.patients.filter(function (p) {
+      return [p.nombre, p.primerApellido, p.segundoApellido].some(function (parte) {
+        var n = sinAcentos(parte || "").trim();
+        return n.length >= 3 && norm.indexOf(" " + n + " ") >= 0;
+      });
+    });
+    return encontrados.length === 1 ? encontrados[0] : null;
+  }
+  function camasOcupadasTexto() {
+    if (!store.patients.length) return "Todavía no hay pacientes registrados en el servicio.";
+    return "Camas ocupadas: " + store.patients.slice()
+      .sort(function (x, y) { return x.cama - y.cama; })
+      .map(function (p) { return "cama " + p.cama + " (" + nombreDe(p) + ")"; })
+      .join(", ") + ".";
+  }
+  function responderChat(texto, pendingNoteId) {
+    store.chat.push({
+      id: nextId("chat"), autor: "ia", texto: texto,
+      pendingNoteId: pendingNoteId == null ? null : pendingNoteId,
+      createdAt: ahora(),
+    });
+  }
   acciones.sendChatMessage = function (args) {
     var texto = textoObligatorio(args && args.texto, "el mensaje", 400);
     store.chat.push({
@@ -1654,39 +1728,49 @@
     });
     var asignadaA = null;
     var primera = store.pendingNotes.slice().sort(function (x, y) { return x.id - y.id; })[0];
-    var match = texto.match(/cama\s*(\d{1,3})/i);
-    if (primera && match) {
-      var cama = Number(match[1]);
-      var patient = porCama(cama);
-      if (patient) {
-        var perfil = perfilActual();
-        var nombreCompleto = nombreDe(patient);
-        store.notes.push({
-          id: nextId("note"), patientId: patient.id,
-          texto: "Nota del pase asignada por ti: " + primera.texto,
-          autor: "Resumen IA — asignada por " + perfil.nombre,
-          rol: perfil.profesion, origen: "ia", createdAt: ahora(), updatedAt: null,
-        });
-        store.pendingNotes = store.pendingNotes.filter(function (x) { return x.id !== primera.id; });
-        limpiarReferenciasPendientes();
-        if (primera.tareaSugerida && primera.horaSugerida) {
-          crearTarea(patient.id, primera.tareaSugerida, primera.horaSugerida, primera.dia || null, true);
-        }
-        store.chat.push({
-          id: nextId("chat"), autor: "ia",
-          texto: primera.tareaSugerida && primera.horaSugerida
-            ? "Hecho. He asignado esa nota a la cama " + cama + " (" + nombreCompleto + ") y he creado la tarea «" + primera.tareaSugerida + "» a las " + primera.horaSugerida + " con su alarma para avisarte."
-            : "Hecho. He asignado esa nota a la cama " + cama + " (" + nombreCompleto + ").",
-          pendingNoteId: null, createdAt: ahora(),
-        });
-        asignadaA = nombreCompleto;
-      } else {
-        store.chat.push({
-          id: nextId("chat"), autor: "ia",
-          texto: "No tengo ningún paciente registrado en la cama " + cama + ". Revisa el número de cama y escríbelo de nuevo, por ejemplo: cama 7.",
-          pendingNoteId: null, createdAt: ahora(),
-        });
+    if (!primera) {
+      responderChat(propuestaGuardada()
+        ? "Te leo. Arriba tienes mi propuesta del pase: acepta o descarta cada nota por separado y yo lo anoto todo, con sus alarmas. Si una nota queda sin cama, te preguntaré aquí de qué cama es."
+        : "Te leo. Ahora mismo no tengo ninguna nota sin cama esperando respuesta. Cuando dictes el pase en Escuchar y lo analice, mi propuesta aparecerá aquí para que la aceptes o la descartes nota a nota; y si alguna nota queda sin cama, te preguntaré aquí y me respondes con el número de cama o el nombre del paciente.");
+      guardar();
+      return { asignadaA: null };
+    }
+    var cama = camaEnTexto(texto);
+    var patient = cama != null ? porCama(cama) : pacienteEnTexto(texto);
+    if (patient) {
+      var perfil = perfilActual();
+      var nombreCompleto = nombreDe(patient);
+      store.notes.push({
+        id: nextId("note"), patientId: patient.id,
+        texto: "Nota del pase asignada por ti: " + primera.texto,
+        autor: "Resumen IA — asignada por " + perfil.nombre,
+        rol: perfil.profesion, origen: "ia", createdAt: ahora(), updatedAt: null,
+      });
+      store.pendingNotes = store.pendingNotes.filter(function (x) { return x.id !== primera.id; });
+      limpiarReferenciasPendientes();
+      if (primera.tareaSugerida && primera.horaSugerida) {
+        crearTarea(patient.id, primera.tareaSugerida, primera.horaSugerida, primera.dia || null, true);
       }
+      responderChat(primera.tareaSugerida && primera.horaSugerida
+        ? "Hecho. He asignado esa nota a la cama " + patient.cama + " (" + nombreCompleto + ") y he creado la tarea «" + primera.tareaSugerida + "» a las " + primera.horaSugerida + " con su alarma para avisarte."
+        : "Hecho. He asignado esa nota a la cama " + patient.cama + " (" + nombreCompleto + ").");
+      asignadaA = nombreCompleto;
+      var siguiente = store.pendingNotes.slice().sort(function (x, y) { return x.id - y.id; })[0];
+      if (siguiente) {
+        responderChat("Me queda otra nota sin cama: " + siguiente.texto +
+          " ¿De qué cama es? Escríbeme el número o el nombre del paciente.",
+          siguiente.id);
+      }
+    } else if (cama != null) {
+      responderChat("No tengo ningún paciente registrado en la cama " + cama +
+        ". " + camasOcupadasTexto() +
+        " La nota sigue esperando: " + primera.texto + " ¿De qué cama es?",
+        primera.id);
+    } else {
+      responderChat("No te entendí la cama. La nota que espera es esta: " + primera.texto +
+        " Respóndeme con el número de cama (por ejemplo: cama 7, o solo 7), " +
+        "en palabras (cama siete) o con el nombre del paciente. " + camasOcupadasTexto(),
+        primera.id);
     }
     guardar();
     return { asignadaA: asignadaA };
@@ -2154,7 +2238,16 @@
         " · último trozo: " + (st.ultimoTrozoMs || 0) + " ms" +
         " · fuente: " + (st.fuenteAudio || "—") + " · pico: " + (st.picoMaximo || 0) +
         " · nativo: " + (st.nativoRelease ? "Release" : "?");
-      mostrarDiagnostico(lineas, st.ultimoError || diagEstado.error);
+      if (pl.estadoDictadoTelefono) {
+        pl.estadoDictadoTelefono().then(function (d) {
+          lineas += "\nDictado sin internet del teléfono: " +
+            (d && d.sinInternetDisponible ? "disponible en este teléfono (Android " + d.apiAndroid + ")"
+              : "no disponible confirmado (Android " + ((d && d.apiAndroid) || "?") + "); se sigue con Whisper");
+          mostrarDiagnostico(lineas, st.ultimoError || diagEstado.error);
+        }).catch(function () { mostrarDiagnostico(lineas, st.ultimoError || diagEstado.error); });
+      } else {
+        mostrarDiagnostico(lineas, st.ultimoError || diagEstado.error);
+      }
     }).catch(function () {});
   }
   try {
