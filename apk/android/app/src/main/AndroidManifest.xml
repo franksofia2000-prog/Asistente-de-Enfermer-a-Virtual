@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Asistente IA Enfermería Cuba — manifiesto Android.
      Permisos mínimos para el trabajo en sala, todo offline:
-     - RECORD_AUDIO: micrófono para Whisper en el teléfono (nunca nube).
+     - RECORD_AUDIO: micrófono para el dictado sin internet del propio teléfono (nunca nube).
      - POST_NOTIFICATIONS + SCHEDULE_EXACT_ALARM: alarmas de tareas.
      - FOREGROUND_SERVICE (microphone): la grabación sigue aunque la
        pantalla se apague; solo la enfermera la detiene. -->
@@ -25,6 +25,16 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <uses-feature android:name="android.hardware.microphone" android:required="true" />
+
+    <!-- Dictado del propio teléfono (2026-12-22): sin declarar la
+         consulta del servicio de reconocimiento, Android 11+ oculta el
+         servicio a la aplicación y SpeechRecognizer parece no existir
+         aunque el teléfono dicte perfectamente con su teclado. -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
 
     <application
         android:allowBackup="false"

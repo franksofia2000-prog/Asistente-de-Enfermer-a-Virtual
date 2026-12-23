@@ -14,6 +14,12 @@ import com.getcapacitor.annotation.CapacitorPlugin
 import java.io.File
 import android.os.Build
 import android.speech.SpeechRecognizer
+import android.content.Intent
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
 
 /**
  * Plugin Capacitor "AiEngine": el puente entre la web (offline-shim.js) y
@@ -52,6 +58,12 @@ import android.speech.SpeechRecognizer
 class AiEnginePlugin : Plugin() {
 
     private var recorder: AudioRecorder? = null
+    // Dictado del propio teléfono (2026-12-22): reconocimiento en el
+    // dispositivo, con resultados parciales, reiniciado tras cada frase
+    // hasta que la enfermera pulsa Detener. No es Whisper.
+    private var dictadoRecognizer: SpeechRecognizer? = null
+    @Volatile private var dictandoTelefono: Boolean = false
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var recordingFile: File? = null
     @Volatile private var ultimoError: String? = null
     @Volatile private var ultimoDiag: String = ""
@@ -325,15 +337,218 @@ class AiEnginePlugin : Plugin() {
         call.resolve(JSObject().put("played", true))
     }
 
+    /* ---------------- dictado del propio teléfono ---------------- */
     /**
-     * Diagnóstico (2026-12-20) de la ruta ALTERNATIVA de dictado: el
-     * reconocimiento sin internet del propio teléfono. NO se usa para
-     * dictar (sigue Whisper) ni se impone: solo informa de si este
-     * teléfono podría hacerlo, para decidir con datos si algún día se
-     * cambia. El dictado normal del teclado puede ir por internet; el
-     * de verdad sin internet exige createOnDeviceSpeechRecognizer
-     * (Android 12/API 31+) y el paquete de español instalado, que solo
-     * se puede comprobar en el propio teléfono.
+     * Un solo toque en «Dictar el pase» (orden de Jordanys, 2026-12-22):
+     * el cursor ya está en el recuadro (lo enfoca la pantalla) y este
+     * método arranca el reconocimiento de voz DEL PROPIO TELÉFONO sin
+     * que la enfermera toque el micrófono del teclado. Android no
+     * permite a una aplicación activar el dictado interno del teclado
+     * (IME): la vía real es SpeechRecognizer. Para no enviar audio
+     * clínico a ningún servidor solo se arranca si el teléfono confirma
+     * reconocimiento en el dispositivo (Android 12/API 31+,
+     * isOnDeviceRecognitionAvailable + createOnDeviceSpeechRecognizer,
+     * EXTRA_PREFER_OFFLINE); si no lo confirma, se rechaza con el
+     * motivo en español y la pantalla deja el cursor en el recuadro
+     * para dictar con el micrófono del teclado, como hasta ahora.
+     * Resultados parciales según habla (onDictationPartial) y frase
+     * final al cerrar cada frase (onDictationFinal); tras cada frase o
+     * silencio se reinicia solo, continuo, hasta stopDictation.
+     * Nunca se usa Whisper en esta vía.
+     */
+    @PluginMethod
+    fun startDictation(call: PluginCall) {
+        if (dictandoTelefono) {
+            call.resolve(JSObject().put("dictando", true).put("sinInternet", true))
+            return
+        }
+        if (getPermissionState("microfono") != PermissionState.GRANTED) {
+            requestPermissionForAliases(arrayOf("microfono", "notificaciones"), call, "permisoDictadoCallback")
+            return
+        }
+        empezarDictado(call)
+    }
+
+    @PermissionCallback
+    fun permisoDictadoCallback(call: PluginCall) {
+        if (getPermissionState("microfono") == PermissionState.GRANTED) {
+            empezarDictado(call)
+        } else {
+            call.reject("Permiso de micrófono denegado: sin él no se puede dictar el pase. Actívalo en Ajustes de Android > Aplicaciones > Asistente IA Enfermería Cuba > Permisos > Micrófono, y vuelve a pulsar «Dictar el pase».")
+        }
+    }
+
+    private fun sinInternetConfirmado(): Boolean =
+        Build.VERSION.SDK_INT >= 31 &&
+            try { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }
+            catch (t: Throwable) { false }
+
+    private fun emitirDictado(tipo: String, texto: String) {
+        val ret = JSObject().put("tipo", tipo).put("texto", texto)
+        try { notifyListeners("dictation", ret) } catch (t: Throwable) {}
+        val funcion = when (tipo) {
+            "parcial" -> "onDictationPartial"
+            "final" -> "onDictationFinal"
+            "error" -> "onDictationError"
+            else -> "onDictationState"
+        }
+        evalJs("window.EnfermeriaAI && window.EnfermeriaAI.$funcion && window.EnfermeriaAI.$funcion(${org.json.JSONObject.quote(texto)})")
+    }
+
+    private fun intentDictado(): Intent =
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-ES")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "es-ES")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            // Pausas normales del pase sin cortar la frase a la primera.
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1000L)
+        }
+
+    private fun crearRecognizerDictado(): SpeechRecognizer? {
+        return try {
+            val recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+            recognizer.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) { emitirDictado("estado", "escuchando") }
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onError(error: Int) {
+                    if (!dictandoTelefono) return
+                    when (error) {
+                        SpeechRecognizer.ERROR_NO_MATCH,
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                        SpeechRecognizer.ERROR_CLIENT -> reiniciarDictado(350)
+                        else -> {
+                            dictandoTelefono = false
+                            emitirDictado("error", mensajeErrorDictado(error))
+                            destruirRecognizerDictado()
+                        }
+                    }
+                }
+                override fun onResults(results: Bundle?) {
+                    val texto = results
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()?.trim().orEmpty()
+                    if (texto.isNotEmpty()) emitirDictado("final", texto)
+                    if (dictandoTelefono) reiniciarDictado(200)
+                }
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val texto = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()?.trim().orEmpty()
+                    if (texto.isNotEmpty()) emitirDictado("parcial", texto)
+                }
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+            recognizer
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    private fun mensajeErrorDictado(error: Int): String = when (error) {
+        SpeechRecognizer.ERROR_AUDIO -> "El micrófono falló al dictar. Revisa el permiso de micrófono y pulsa «Dictar el pase» de nuevo; lo ya dictado sigue en el recuadro."
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Falta el permiso de micrófono para dictar. Actívalo en Ajustes de Android > Aplicaciones > Asistente IA Enfermería Cuba > Permisos > Micrófono."
+        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+            "El dictado del teléfono pidió internet y se detuvo para no enviar el pase fuera del teléfono. Dicta con el micrófono del teclado o revisa el paquete de español sin internet del teléfono."
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
+            "El paquete de español sin internet no está disponible en este teléfono. Instálalo en los ajustes de dictado por voz del teléfono o dicta con el micrófono del teclado; lo ya dictado sigue en el recuadro."
+        else -> "El dictado del teléfono se detuvo (error $error). Lo ya dictado sigue en el recuadro; pulsa «Dictar el pase» para seguir."
+    }
+
+    private fun destruirRecognizerDictado() {
+        val recognizer = dictadoRecognizer
+        dictadoRecognizer = null
+        if (recognizer != null) {
+            mainHandler.post {
+                try { recognizer.cancel() } catch (t: Throwable) {}
+                try { recognizer.destroy() } catch (t: Throwable) {}
+            }
+        }
+    }
+
+    private fun reiniciarDictado(esperaMs: Long) {
+        mainHandler.postDelayed({
+            if (!dictandoTelefono) return@postDelayed
+            destruirRecognizerDictado()
+            val recognizer = crearRecognizerDictado()
+            if (recognizer == null) {
+                dictandoTelefono = false
+                emitirDictado("error", "El dictado sin internet del teléfono dejó de estar disponible. Lo ya dictado sigue en el recuadro; dicta con el micrófono del teclado.")
+                return@postDelayed
+            }
+            dictadoRecognizer = recognizer
+            try {
+                recognizer.startListening(intentDictado())
+            } catch (t: Throwable) {
+                dictandoTelefono = false
+                emitirDictado("error", "No se pudo seguir dictando: ${t.message}. Lo ya dictado sigue en el recuadro.")
+            }
+        }, esperaMs)
+    }
+
+    private fun empezarDictado(call: PluginCall) {
+        val disponible = try { SpeechRecognizer.isRecognitionAvailable(context) }
+            catch (t: Throwable) { false }
+        if (!disponible) {
+            call.reject("Este teléfono no ofrece reconocimiento de voz a las aplicaciones. El cursor quedó en el recuadro: dicta con el micrófono del teclado del teléfono.")
+            return
+        }
+        if (!sinInternetConfirmado()) {
+            call.reject("Este teléfono no confirma dictado en español sin internet dentro de la aplicación (hace falta Android 12 o superior y el paquete de español instalado), y no se va a enviar el pase a ningún servidor. El cursor quedó en el recuadro: dicta con el micrófono del teclado del teléfono, como hasta ahora.")
+            return
+        }
+        mainHandler.post {
+            val recognizer = crearRecognizerDictado()
+            if (recognizer == null) {
+                call.reject("No se pudo arrancar el dictado sin internet del teléfono. El cursor quedó en el recuadro: dicta con el micrófono del teclado del teléfono.")
+                return@post
+            }
+            dictadoRecognizer = recognizer
+            dictandoTelefono = true
+            try {
+                recognizer.startListening(intentDictado())
+                val ret = JSObject()
+                ret.put("dictando", true)
+                ret.put("sinInternet", true)
+                ret.put("apiAndroid", Build.VERSION.SDK_INT)
+                call.resolve(ret)
+            } catch (t: Throwable) {
+                dictandoTelefono = false
+                destruirRecognizerDictado()
+                call.reject("No se pudo arrancar el dictado del teléfono: ${t.message}. El cursor quedó en el recuadro: dicta con el micrófono del teclado del teléfono.")
+            }
+        }
+    }
+
+    /** La enfermera detiene el dictado. Lo dictado queda en el recuadro. */
+    @PluginMethod
+    fun stopDictation(call: PluginCall) {
+        dictandoTelefono = false
+        val recognizer = dictadoRecognizer
+        dictadoRecognizer = null
+        if (recognizer != null) {
+            mainHandler.post {
+                try { recognizer.stopListening() } catch (t: Throwable) {}
+                mainHandler.postDelayed({
+                    try { recognizer.destroy() } catch (t: Throwable) {}
+                }, 400)
+            }
+        }
+        call.resolve(JSObject().put("dictando", false))
+    }
+
+    /**
+     * Diagnóstico del dictado del propio teléfono: si este teléfono
+     * confirma reconocimiento en el dispositivo (sin internet) para
+     * arrancar con un solo toque en «Dictar el pase».
      */
     @PluginMethod
     fun estadoDictadoTelefono(call: PluginCall) {
@@ -341,11 +556,9 @@ class AiEnginePlugin : Plugin() {
         ret.put("apiAndroid", Build.VERSION.SDK_INT)
         ret.put("reconocimientoDisponible",
             try { SpeechRecognizer.isRecognitionAvailable(context) } catch (t: Throwable) { false })
-        ret.put("sinInternetDisponible",
-            if (Build.VERSION.SDK_INT >= 31) {
-                try { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }
-                catch (t: Throwable) { false }
-            } else false)
+        ret.put("sinInternetDisponible", sinInternetConfirmado())
+        ret.put("dictando", dictandoTelefono)
         call.resolve(ret)
     }
+
 }

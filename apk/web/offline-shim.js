@@ -23,17 +23,17 @@
  * La cabecera del paciente lleva edad y alergias editables; sin alergias
  * conocidas la casilla dice «No refiere».
  *
- * Voz: la pantalla Escuchar usa SpeechRecognition/webkitSpeechRecognition
- * del navegador, que en la WebView de la APK no existe o sería en línea.
- * Por eso, SOLO si el plugin nativo Capacitor «AiEngine» está presente, este
- * shim instala un SpeechRecognition falso respaldado por Whisper Base
- * dentro del teléfono: start() llama a AiEngine.startRecording() (que pide
- * el permiso de micrófono), los trozos que Whisper transcribe llegan por
- * window.EnfermeriaAI.onTranscript (y por el evento «transcript» del
- * plugin, deduplicado) y se emiten como onresult con frases finales en el
- * formato que espera App.tsx. Nunca se pausa solo: solo stop()/abort() de
- * la enfermera lo detienen (AiEngine.stopRecording()). Si el plugin no
- * está (prueba en un navegador), el SpeechRecognition real queda intacto.
+ * Voz (órdenes de Jordanys, 2026-12-20 y 2026-12-22, corazón del
+ * pase): nada del botón amarillo Whisper que falló en apk-15. Un solo
+ * toque en «Dictar el pase» deja el cursor en el recuadro y arranca el
+ * reconocimiento sin internet del propio teléfono
+ * (AiEngine.startDictation, parciales según habla, continuo hasta
+ * «Detener dictado») sin tocar el micrófono del teclado; si el
+ * teléfono no confirma reconocimiento en el dispositivo, no se envía
+ * audio a ningún servidor y se dicta con el micrófono del teclado.
+ * Este shim no instala el SpeechRecognition falso de Whisper ni
+ * inyecta diagnóstico sobre el recuadro. Whisper Base sigue dentro de
+ * la APK sin usarse en el pase: quitarlo es decisión de Jordanys.
  *
  * Análisis: procesarTranscripcion intenta Qwen 1.5B en el teléfono
  * (AiEngine.complete, maxTokens 800) con un tiempo límite corto; si Qwen
@@ -61,13 +61,17 @@
 
   var KEY = "enf-cuba-apk-v2";
   var ADMIN_EMAIL_DEFECTO = "franksofia2000@gmail.com";
-  /* Tiempo límite corto para Qwen en el teléfono: el cliente espera 20 s
-     antes de pasar a su capa local, así que el shim debe responder antes.
-     Si Qwen tarda más, la capa local analiza al instante y la propuesta
-     llega igual al chat, nota a nota. (La versión anterior esperaba 90 s
-     por parte y la pantalla se quedaba en «analizando».) */
-  var QWEN_TIMEOUT_MS = 12000;
-  var QWEN_MAX_TOKENS = 800;
+  /* Tiempo límite para Qwen en el teléfono (2026-12-22, corazón del
+     pase: procesar tiene que ser rápido o no sirve frente a papel y
+     bolígrafo). Antes se esperaban 12 s a Qwen antes de caer a la capa
+     local: en un teléfono modesto eso era esperar 12 s para acabar en
+     la capa local igualmente. Ahora la propuesta local se calcula
+     ANTES (milisegundos) y Qwen solo tiene 4 s para mejorarla; si no
+     responde en 4 s, la propuesta local ya calculada pasa al chat sin
+     espera añadida. maxTokens baja a 600: la salida es JSON plano de
+     fragmentos breves y generar de más solo demora. */
+  var QWEN_TIMEOUT_MS = 4000;
+  var QWEN_MAX_TOKENS = 600;
   var MAX_PROMPT_CHARS = 12000; // el mismo límite de AiEnginePlugin.complete
   var MAX_FRAGMENTOS = 60; // el mismo límite por análisis del servidor
   /* Topes solo para listas no clínicas (chat, descartados, pendientes y
@@ -242,7 +246,7 @@
     var paciente = porId(store.patients, tarea.patientId);
     var fecha = fechaAlarma(tarea.hora, tarea.dia);
     if (!fecha) return;
-    var titulo = "Tarea del servicio" + (paciente ? " · cama " + paciente.cama : "");
+    var titulo = paciente ? "Cama " + paciente.cama + " — " + nombreDe(paciente) : "Tarea del servicio";
     var cuerpo = tarea.texto + " a las " + tarea.hora + (tarea.dia ? " (" + tarea.dia + ")" : "") + ".";
     try {
       var pl = pluginAi();
@@ -537,10 +541,18 @@
      nacía y, sin tarea, tampoco nacía su alarma. */
   var RAIZ_VERBO_TAREA = new RegExp("\\b(?:" + VERBOS_TAREA.join("|") + ")\\w*\\b");
 
-  function horaHablada(textoNorm) {
-    var digital = textoNorm.match(/\b(\d{1,2}):(\d{2})\b/);
+  function horaHablada(textoNormOriginal) {
+    /* AM/PM dictado («a las 7 pm», «7:00 p. m.», «doce am»): se traduce
+       a la parte del día que ya entiende el resto de la función. Sin
+       esto, «7 pm» nacía como 07:00 y la alarma sonaba 12 horas antes. */
+    var textoNorm = String(textoNormOriginal || "")
+      .replace(/\bp\.?\s?m\.?\b/g, "de la tarde")
+      .replace(/\ba\.?\s?m\.?\b/g, "de la manana");
+    var digital = textoNorm.match(/\b(\d{1,2}):(\d{2})(?:\s+de la\s+(tarde|noche|manana|madrugada))?\b/);
     if (digital) {
       var hd = Number(digital[1]), md = Number(digital[2]);
+      if ((digital[3] === "tarde" || digital[3] === "noche") && hd < 12) hd += 12;
+      if (digital[3] === "manana" && hd === 12) hd = 0;
       if (hd <= 23 && md <= 59) return (hd < 10 ? "0" : "") + hd + ":" + (md < 10 ? "0" : "") + md;
     }
     var numeros = "una|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce";
@@ -635,14 +647,17 @@
         cama = /^\d+$/.test(camaMatch[1]) ? Number(camaMatch[1]) : (NUMEROS_HABLADOS[camaMatch[1]] || 0);
       }
       if (cama === 0) {
-        for (var i = 0; i < patients.length; i++) {
-          var nombre = sinAcentos(patients[i].nombre);
-          var apellido = sinAcentos(patients[i].primerApellido);
-          if (norm.indexOf(nombre + " " + apellido) >= 0 || new RegExp("\\b" + nombre + "\\b").test(norm)) {
-            cama = patients[i].cama;
-            break;
-          }
-        }
+        /* Nombre solo si identifica a UN paciente: si hay dos con el
+           mismo nombre (o apellido), no se adivina y la nota queda
+           pendiente de preguntar, para no asignarla al equivocado. */
+        var candidatos = patients.filter(function (p) {
+          var nombre = sinAcentos(p.nombre);
+          var apellido = sinAcentos(p.primerApellido);
+          return norm.indexOf(nombre + " " + apellido) >= 0 ||
+            new RegExp("\\b" + nombre + "\\b").test(norm) ||
+            new RegExp("\\b" + apellido + "\\b").test(norm);
+        });
+        if (candidatos.length === 1) cama = candidatos[0].cama;
       }
       var examen = EXAMENES_LAB.find(function (e) { return norm.indexOf(e) >= 0; });
       var hora = horaHablada(norm);
@@ -1043,7 +1058,7 @@
     return (
       "Eres Qwen, la única IA de la app. Analiza RÁPIDO el pase dictado por voz en un servicio hospitalario de Cuba (puede ser una terapia o una sala abierta) y devuelve fragmentos EN EL ORDEN en que aparecen, uno por frase o idea, sin omitir nada. Es una propuesta: la enfermera aceptará o descartará antes de anotarse nada.\n" +
       "tipo=clinico si habla de un paciente o su atención (cama, nombre, diagnóstico, síntomas, medicación, dosis, curación, sonda, catéter, venoclisis, quirófano, traslado, alta, examen, laboratorio, tarea, hora); su nota breve y fiel en tercera persona va a la ficha. Clínico sin cama ni nombre sigue clinico con cama 0, nunca descartado. tipo=descartado solo lo ajeno al hospital y a los pacientes (conversación personal, saludos, café, turnos, bromas, quejas): motivo breve y nota/tarea/hora/laboratorio vacíos. Ante la duda, clinico.\n" +
-      "cama: solo la dicha en ESE fragmento (cama 5, cama cinco) o la del paciente nombrado de la lista; si no, 0. Nunca completes la cama por contexto. original: el fragmento tal como se dijo. tarea: acción en infinitivo breve si la hay, con hora HH:MM 24 h (once y media=11:30, siete de la tarde=19:00) y dia (hoy, mañana, pasado mañana o vacío; «de la mañana» es parte de la hora, no el día). Toda tarea con hora llevará alarma automática al aceptarla. soloTarea=true solo si es únicamente una acción con día u hora, sin observación nueva. Separa SIEMPRE cada tarea: «mañana hay que extraerle sangre para el hemograma a una hora y mañana tiene salón de operaciones a otra» son dos fragmentos clínicos con su tarea, día y hora, nunca uno descartado ni a medias. Una tarea clínica a medio entender sigue clinico, jamás descartado.\n" +
+      "cama: solo la dicha en ESE fragmento (cama 5, cama cinco) o la del paciente nombrado de la lista; si no, 0. Nunca completes la cama por contexto. original: el fragmento tal como se dijo. tarea: acción en infinitivo breve si la hay, con hora HH:MM 24 h (once y media=11:30, siete de la tarde=19:00, 7 pm=19:00, 7 am=07:00) y dia (hoy, mañana, pasado mañana o vacío; «de la mañana» es parte de la hora, no el día). Toda tarea con hora llevará alarma automática al aceptarla. soloTarea=true solo si es únicamente una acción con día u hora, sin observación nueva. Separa SIEMPRE cada tarea: «mañana hay que extraerle sangre para el hemograma a una hora y mañana tiene salón de operaciones a otra» son dos fragmentos clínicos con su tarea, día y hora, nunca uno descartado ni a medias. Una tarea clínica a medio entender sigue clinico, jamás descartado.\n" +
       "El dictado copia mal la terminología médica: recupérala por el contexto en la nota (a febril=afebril, antibiótico terapia=antibioticoterapia, emo grama=hemograma, uro cultivo=urocultivo, hemo globina=hemoglobina, glice mía=glicemia, diu resis=diuresis, dis nea=disnea, veno clisis=venoclisis, neumo nía=neumonía, pielone fritiz=pielonefritis) y pon en correccion «oído → correcto» (si nada, vacío). Muletillas no son fragmentos; quédate con la corrección final si se corrige hablando. Nunca cambies cifras, dosis ni horas; si un término no se entiende con seguridad o la duda cambia el significado (febril/afebril, hipo/hiper), déjalo tal como vino.\n" +
       "Laboratorio: si hay examen con resultado o muestra tomada pendiente, labExamen bien escrito, labResultado tal como se dijo y labEstado pendiente si aún no hay resultado o nadie lo valoró (en proceso nunca es normal), normal/alterado solo si se dijo. Ordenar tomar una muestra a una hora es tarea, sin laboratorio. Sin laboratorio: labExamen y labResultado vacíos, labEstado sin.\n" +
       "Devuelve SOLO un JSON con esta forma: {\"fragmentos\":[{\"tipo\":\"clinico\",\"cama\":5,\"nota\":\"...\",\"original\":\"...\",\"tarea\":\"\",\"hora\":\"\",\"dia\":\"\",\"soloTarea\":false,\"motivo\":\"\",\"labExamen\":\"\",\"labResultado\":\"\",\"labEstado\":\"sin\",\"correccion\":\"\"}]}\n\n" +
@@ -1087,7 +1102,7 @@
   function guardarPropuestaEnSesion(resultado) {
     store.baseCreada = true;
     store.session.propuesta = resultado.propuesta;
-    store.session.estado = store.session.estado === "grabando" ? "grabando" : "resumen_pendiente";
+    store.session.estado = "resumen_pendiente";
     /* Chat reiniciado al llegar una propuesta nueva: ningún mensaje de
        pases anteriores puede quedar mezclado con esta. */
     store.chat = [];
@@ -1109,7 +1124,7 @@
   function procesarTranscripcion(args) {
     var texto = String((args && args.transcripcion) || "").trim();
     if (texto.length < 10) {
-      throw new Error("Todavía no se ha recogido ninguna voz: dicta el pase primero y después pulsa «Analizar».");
+      throw new Error("Todavía no hay pase en el recuadro: tócalo, dicta con el micrófono del teclado del teléfono y después pulsa «Analizar con Qwen».");
     }
     if (texto.length > 8000) texto = texto.slice(0, 8000);
     if (propuestaGuardada()) {
@@ -1118,12 +1133,19 @@
     if (store.patients.length === 0) {
       throw new Error("No hay pacientes registrados en el servicio: registra primero las cabeceras.");
     }
+    /* La propuesta local se calcula ya, en milisegundos: es la red de
+       seguridad rápida. Si Qwen no responde en su límite corto, esta
+       pasa al chat sin ninguna espera extra. */
+    var propuestaLocalLista = null;
     var analizarLocalAhora = function () {
-      var fragmentos = analizarLocal(texto, store.patients);
-      if (fragmentos.length === 0) {
-        throw new Error("No se pudo analizar lo dictado: no se reconoció ninguna frase. Lo dictado sigue guardado en pantalla; revísalo y pulsa «Analizar» de nuevo.");
+      if (!propuestaLocalLista) {
+        var fragmentos = analizarLocal(texto, store.patients);
+        if (fragmentos.length === 0) {
+          throw new Error("No se pudo analizar lo dictado: no se reconoció ninguna frase. Lo dictado sigue guardado en pantalla; revísalo y pulsa «Analizar» de nuevo.");
+        }
+        propuestaLocalLista = construirPropuesta(fragmentos, "local");
       }
-      return guardarPropuestaEnSesion(construirPropuesta(fragmentos, "local"));
+      return guardarPropuestaEnSesion(propuestaLocalLista);
     };
     var pl = pluginAi();
     if (!pl || !pl.complete) return analizarLocalAhora();
@@ -1531,7 +1553,7 @@
     var propuesta = sanearPropuesta(args && args.propuesta);
     store.baseCreada = true;
     store.session.propuesta = propuesta;
-    store.session.estado = store.session.estado === "grabando" ? "grabando" : "resumen_pendiente";
+    store.session.estado = "resumen_pendiente";
     store.chat = [];
     guardar();
     return { guardada: true, motivo: "guardada" };
@@ -1588,6 +1610,15 @@
       propuesta.items = restantesItems;
       propuesta.resueltos = resueltos;
       store.session.propuesta = propuesta;
+      /* Si ya aceptó una nota sin cama, la pregunta nace YA en el chat
+         (citándola), sin esperar a decidir el resto de la propuesta:
+         asignarla al paciente correcto no puede quedar para después. */
+      var pendienteYa = store.pendingNotes.slice().sort(function (x, y) { return x.id - y.id; })[0];
+      if (pendienteYa) {
+        responderChat("Tienes una nota sin cama: " + pendienteYa.texto +
+          " ¿De qué cama es? Respóndeme con el número de cama (por ejemplo: cama 7, o solo 7), en palabras (cama siete) o con el nombre del paciente, y la asigno al paciente correcto.",
+          pendienteYa.id);
+      }
       store.session.estado = store.session.estado === "grabando" ? "grabando" : "resumen_pendiente";
       guardar();
       return {
@@ -1794,6 +1825,14 @@
     if (pending.tareaSugerida && pending.horaSugerida) {
       crearTarea(patientId, pending.tareaSugerida, pending.horaSugerida, pending.dia || null, true);
     }
+    guardar();
+    return { ok: true };
+  };
+
+  acciones.deletePendingNote = function (args) {
+    var pendingNoteId = idPositivo(args && args.pendingNoteId, "Esa nota pendiente ya no existe.");
+    store.pendingNotes = store.pendingNotes.filter(function (x) { return x.id !== pendingNoteId; });
+    limpiarReferenciasPendientes();
     guardar();
     return { ok: true };
   };
@@ -2250,18 +2289,10 @@
       }
     }).catch(function () {});
   }
-  try {
-    if (typeof document !== "undefined" && typeof MutationObserver !== "undefined") {
-      setInterval(function () {
-        if (!document.hidden && cuadroTranscripcion()) refrescarDiagnostico();
-      }, 5000);
-      new MutationObserver(function () {
-        if (cuadroTranscripcion() && !document.getElementById("diagnostico-escuchar")) {
-          refrescarDiagnostico();
-        }
-      }).observe(document.documentElement, { childList: true, subtree: true });
-    }
-  } catch (e) {}
+  /* Sin inyección de diagnóstico sobre el recuadro del pase
+     (2026-12-20): el recuadro es del teclado del teléfono y nada debe
+     aparecer encima ni interceptar el toque. mostrarDiagnostico/
+     refrescarDiagnostico quedan solo para errores internos dormidos. */
 
   /* ============ SpeechRecognition falso respaldado por Whisper =========== */
   /* La pantalla Escuchar crea el reconocimiento con continuous=true e
@@ -2489,8 +2520,10 @@
   /* Puente que llama el plugin nativo (evalJs) con cada trozo de Whisper,
      con los errores de grabación y con el diagnóstico de nivel/segundos. */
   window.EnfermeriaAI = window.EnfermeriaAI || {};
-  window.EnfermeriaAI.onTranscript = function (texto) {
-    return recibirTrozo(texto, "directo");
+  window.EnfermeriaAI.onTranscript = function () {
+    /* El pase se dicta con el teclado del teléfono (2026-12-20): ningún
+       trozo de Whisper debe escribirse en el recuadro. */
+    return false;
   };
   window.EnfermeriaAI.onError = function (msg) {
     /* Un error de transcripción durante el pase NO pausa ni detiene la
@@ -2513,21 +2546,11 @@
   /* Acceso de solo lectura para diagnóstico y pruebas. */
   window.EnfermeriaAI.accionesOffline = Object.keys(acciones);
 
-  /* El puente de Capacitor suele estar listo antes de cargar la página,
-     pero si el plugin tardara unos instantes se reintenta un rato; si
-     nunca aparece (navegador de prueba), no se toca nada. */
-  if (!instalarReconocimientoNativo()) {
-    var intentosInstalacion = 0;
-    var temporizadorInstalacion = setInterval(function () {
-      intentosInstalacion += 1;
-      if (instalarReconocimientoNativo() || intentosInstalacion >= 240) {
-        clearInterval(temporizadorInstalacion);
-      }
-    }, 500);
-  }
+  /* Ya no se instala el reconocimiento falso de Whisper (2026-12-20):
+     la pantalla no lo usa y el dictado es el del teclado del teléfono. */
 
   try {
     console.log("[EnfermeriaIA-APK] capa offline activa: acciones locales, sin servidor" +
-      (reconocimientoInstalado ? ", dictado con Whisper en el teléfono." : "."));
+      (", pase dictado con el teléfono, un solo toque."));
   } catch (e) {}
 })();
